@@ -15,8 +15,10 @@
 # limitations under the License.
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from contextlib import contextmanager
 from typing import Generator
 
 import ray
@@ -26,7 +28,7 @@ from sglang.srt.weight_sync.utils import _preprocess_tensor_for_update_weights
 from sglang.srt.weight_sync.utils import update_weights as sgl_update_weights
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
-from verl.utils.distributed.device import get_device_id
+from verl.utils.distributed.device import get_device_id, is_npu_available
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
@@ -41,6 +43,7 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
     SGLANG_LORA_NAME,
     get_named_tensor_buckets,
     lora_base_kept_on_sleep,
+    lora_rank_of,
     normalize_peft_config_for_sglang,
 )
 
@@ -48,9 +51,18 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
-def _uses_quantized_refit(config: RolloutConfig, model_config: HFModelConfig) -> bool:
-    quantization_config = resolve_sglang_quantization_config(config, model_config)
-    return quantization_config is not None and uses_sglang_refit_loader(quantization_config)
+def _check_ipc_response(stage: str, response: dict) -> None:
+    # SGLang sends plain text on a successful cache flush. The HTTP adapter
+    # returns an empty dict after exhausting retries, which must block publication.
+    if (
+        stage == "flush_cache"
+        and response
+        and "success" not in response
+        and response.get("text", "").startswith("Cache flushed.")
+    ):
+        return
+    if not response or response.get("success") is not True:
+        raise RuntimeError(f"SGLang {stage} failed: {response!r}")
 
 
 def _strip_lora_base_layer(name: str) -> str:
@@ -266,7 +278,8 @@ class ServerAdapter(BaseRollout):
             - runtime envs: https://github.com/THUDM/slime/blob/fb7605cc5fb09af0f9369d37f7192f12bddee577/slime/ray/ppo_actor.py#L39
         """
         await self._init_server_adapter()
-        use_quantized_refit = _uses_quantized_refit(self.config, self.model_config)
+        quantization = resolve_sglang_quantization_config(self.config, self.model_config)
+        use_quantized_refit = quantization is not None and uses_sglang_refit_loader(quantization)
 
         # Delta checkpoint-engine wire (standalone replicas): the generator yields
         # per-flush sparse payloads, applied in place through the verl custom
@@ -286,6 +299,23 @@ class ServerAdapter(BaseRollout):
         # Only HTTP dispatch is gated on self._engine.
 
         peft_config, base_sync_done = kwargs.get("peft_config", None), kwargs.get("base_sync_done", False)
+        if (
+            is_npu_available
+            and getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+            and wire_format == "named_tensors"
+            and quantization is None
+            and not peft_config
+            and not lora_rank_of(self.model_config)
+            and not getattr(self.config.mtp, "enable", False)
+            and self.config.pipeline_model_parallel_size == self.config.data_parallel_size == 1
+            and (
+                self._pd_role is None
+                or self.config.disaggregation.decode_tensor_model_parallel_size
+                in (None, self.config.tensor_model_parallel_size)
+            )
+        ):
+            await self._update_qwen4_ipc(weights, global_steps)
+            return
         if peft_config and base_sync_done:
             if self.device_mesh["infer_tp"].get_local_rank() == 0:
                 # unload lora
@@ -335,6 +365,98 @@ class ServerAdapter(BaseRollout):
             if global_steps is not None:
                 await self.server_actor.set_global_steps.remote(global_steps)
 
+    @contextmanager
+    def _ipc_phase(self, stage: str):
+        """Keep every PP=1 producer in the same bucket until all TP leaders acknowledge it."""
+        error = None
+        try:
+            yield
+        except (Exception, asyncio.CancelledError) as exc:
+            error = exc
+
+        # Other TP groups (including the paired PD role) must not enter the next
+        # FSDP collective or publish a step if just one server failed.
+        failed = torch.tensor([int(error is not None)], dtype=torch.int32, device=self.device_mesh.device_type)
+        for axis in ("infer_tp", "dp"):
+            mesh = self.device_mesh[axis]
+            if mesh.size() > 1:
+                torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX, group=mesh.get_group())
+        if error is not None:
+            raise error
+        if failed.item():
+            raise RuntimeError(f"SGLang {stage} failed on another rollout rank")
+
+    async def _update_qwen4_ipc(self, weights, global_steps):
+        """Send full PP=1 buckets without an in-process SGLang Engine or get_parallel() context."""
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+
+        leader = self.device_mesh["infer_tp"].get_local_rank() == 0
+        bucket_bytes = int(self.config.checkpoint_engine.update_weights_bucket_megabytes) << 20
+        trace = leader and global_steps is not None and os.getenv("UA_QWEN4_TRACE") == "1"
+        bucket_count = leader_bytes = 0
+        opened = False
+        try:
+            with self._ipc_phase("begin_weight_update"):
+                monkey_patch_torch_reductions()
+                if leader:
+                    _check_ipc_response("begin_weight_update", await self._engine.begin_weight_update())
+                    opened = True
+
+            batches = get_named_tensor_buckets(weights, bucket_bytes)
+            applied = False
+            while True:
+                with self._ipc_phase("serialize"):
+                    batch = await anext(batches, None)
+                    if batch is None:
+                        if not applied:
+                            raise RuntimeError("Refusing to publish an empty SGLang weight update")
+                        break
+                    # Hold the materialized DTensor storage on every producer until
+                    # the corresponding server has finished importing its handles.
+                    live = [
+                        (
+                            _strip_lora_base_layer(name),
+                            _to_ipc_device(_preprocess_tensor_for_update_weights(t.detach())),
+                        )
+                        for name, t in batch
+                    ]
+                    serialized = [(name, MultiprocessingSerializer.serialize(t)) for name, t in live]
+                with self._ipc_phase("update_weights_from_tensor"):
+                    req = self._gather_ipc_request(serialized, load_format=None, flush_cache=False)
+                    if leader:
+                        post = asyncio.create_task(self._engine.update_weights_from_tensor(req))
+                        try:
+                            result = await asyncio.shield(post)
+                        except asyncio.CancelledError:
+                            await post
+                            raise
+                        _check_ipc_response("update_weights_from_tensor", result)
+                        if trace:
+                            # Tensor metadata only. No device reads or extra collectives.
+                            bucket_count += 1
+                            leader_bytes += sum(t.nbytes for _, t in live)
+                applied = True
+                del batch, live, serialized, req
+        finally:
+            with self._ipc_phase("end_weight_update"):
+                if opened:
+                    _check_ipc_response("end_weight_update", await self._engine.end_weight_update())
+
+        with self._ipc_phase("flush_cache"):
+            if leader:
+                _check_ipc_response("flush_cache", await self._engine.flush_cache())
+        if global_steps is not None:
+            with self._ipc_phase("set_global_steps"):
+                if leader:
+                    await self.server_actor.set_global_steps.remote(global_steps)
+            if trace:
+                # Print only after every leader has acknowledged publication.
+                print(
+                    f"UA_QWEN4_TRACE event=ipc role={self._pd_role or 'combined'} replica={self.replica_rank} "
+                    f"version={global_steps} buckets={bucket_count} leader_bytes={leader_bytes}",
+                    flush=True,
+                )
+
     async def _update_weights_delta(self, flushes, global_steps: int = None) -> None:
         """Apply the delta engine's sparse flushes in place.
 
@@ -372,18 +494,23 @@ class ServerAdapter(BaseRollout):
         so the radix cache is flushed only on the stream's last flush instead of on
         every bucket. Checksum is re-verified inside each SGLang worker (fail loud).
         """
-        import torch.distributed as dist
-        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
-        from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
-        from sglang.srt.utils import MultiprocessingSerializer
         from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
         from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
 
         monkey_patch_torch_reductions()
+        serialized = [(name, MultiprocessingSerializer.serialize(t.detach())) for name, t in params_batch]
+        req = self._gather_ipc_request(serialized, load_format=LOADER_FQN, flush_cache=flush_cache)
+        if req is not None:
+            await self._engine.update_weights_from_tensor(req)
+
+    def _gather_ipc_request(self, serialized, *, load_format, flush_cache):
+        import torch.distributed as dist
+        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+        from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
+
         mesh = self.device_mesh["infer_tp"]
         tp_size = mesh.mesh.size()[0]
-        serialized = [(name, MultiprocessingSerializer.serialize(t.detach())) for name, t in params_batch]
 
         gathered = [None for _ in range(tp_size)] if mesh.get_local_rank() == 0 else None
         dist.gather_object(
@@ -395,16 +522,17 @@ class ServerAdapter(BaseRollout):
         if mesh.get_local_rank() != 0:
             return
 
-        named_tensors = [
-            (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
-            for group in zip(*gathered, strict=True)
-        ]
-        req = UpdateWeightsFromTensorReqInput(
+        named_tensors = []
+        for parts in zip(*gathered, strict=True):
+            name = parts[0][0]
+            if any(peer_name != name for peer_name, _ in parts):
+                raise ValueError(f"IPC tensor name mismatch across TP ranks for {name!r}")
+            named_tensors.append((name, LocalSerializedTensor(values=[part[1] for part in parts])))
+        return UpdateWeightsFromTensorReqInput(
             serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(tp_size)],
-            load_format=LOADER_FQN,
+            load_format=load_format,
             flush_cache=flush_cache,
         )
-        await self._engine.update_weights_from_tensor(req)
 
     def wrap_lora_params(self, peft_config: dict, weights: Generator[tuple[str, torch.Tensor]]):
         # peft config

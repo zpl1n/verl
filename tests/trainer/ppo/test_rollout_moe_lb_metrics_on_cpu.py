@@ -174,6 +174,37 @@ def test_rollout_moe_load_balance_accumulator_infers_num_experts(monkeypatch):
     assert accumulator.total_assignments() == 1
 
 
+def test_v1_moe_metrics_at_mixed_prompt_boundary():
+    lengths = torch.tensor([46] * 2 + [47] * 30)
+    routes = torch.zeros(32, 49, 40, 8, dtype=torch.int32)
+    routes[torch.arange(32), lengths] = torch.arange(8, dtype=routes.dtype).expand(32, 40, 8)
+    routes[torch.arange(32), lengths + 1] = -1
+    batch = SimpleNamespace(
+        batch={
+            "prompt_length": lengths.float(),
+            "response_mask": torch.ones(32, 2, dtype=torch.bool),
+            "routed_experts": routes,
+        }
+    )
+    accumulator = RolloutMoELoadBalanceMetricsAccumulator(model_config={"num_experts": 256})
+    metrics = compute_moe_lb_metrics(batch, moe_lb_metrics_interval=1, global_steps=1, accumulator=accumulator)
+    assert metrics["rollout/moe/routed_expert_assignments"] == 32 * 40 * 8
+    assert metrics["rollout/moe/routed_experts_found"] == 1
+    routes[0, 46, 0, 0] = -1
+    metrics = compute_moe_lb_metrics(batch, moe_lb_metrics_interval=1, global_steps=2, accumulator=accumulator)
+    assert metrics["rollout/moe/routed_experts_found"] == 0
+
+
+def test_v1_moe_metrics_skip_prompts_padding_and_masked_tokens():
+    # The first sample has a shorter response and the second has a masked turn.
+    routes = torch.tensor([[3, 3, 3, 1, -1, 0], [3, 3, 1, 3, 2, -1]]).view(2, 6, 1, 1)
+    mask = torch.tensor([[1, 1, 0, 0], [1, 0, 1, 1]])
+    counts = metric_utils._compute_rollout_moe_load_counts(
+        routes, mask, num_experts=4, prompt_lengths=torch.tensor([3, 2])
+    )
+    assert counts.tolist() == [[0, 2, 1, 0]]
+
+
 def test_compute_moe_lb_metrics_accumulates_until_interval():
     accumulator = RolloutMoELoadBalanceMetricsAccumulator(model_config={"num_experts": 2})
     batch = SimpleNamespace(

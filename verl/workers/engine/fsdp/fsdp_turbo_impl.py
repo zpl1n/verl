@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from functools import wraps
 
 import torch
@@ -240,6 +241,19 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 f"packed input_ids length ({packed_tokens.shape[1]})."
             )
         model_inputs["routed_experts"] = targets.unsqueeze(0)
+        if (
+            os.getenv("UA_QWEN4_TRACE") == "1"
+            and self.rank == 0
+            and self.model_config.hf_config.model_type == "qwen4_moe"
+            and getattr(self, "_last_r3_trace_mode", None) != self.mode
+        ):
+            # Trace the first packed input of each phase without synchronizing device data.
+            self._last_r3_trace_mode = self.mode
+            print(
+                f"UA_QWEN4_TRACE event=r3 rank=0 phase={self.mode} rows={targets.shape[0]} "
+                f"layers={targets.shape[1]} topk={targets.shape[2]} pad={pad_size}",
+                flush=True,
+            )
         return model_inputs, output_args
 
     def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):

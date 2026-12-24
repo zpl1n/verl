@@ -339,6 +339,8 @@ class _GenerateRequest:
     bootstrap_host: str | None = None
     bootstrap_port: int | None = None
     bootstrap_room: int | None = None
+    return_routed_experts: bool = False
+    routed_experts_start_len: int = 0
 
 
 @pytest.fixture
@@ -398,6 +400,8 @@ def _server_with_response(server_module, output_ids, meta_info, *, k, finish="st
 
     server = object.__new__(server_module.SGLangHttpServer)
     server._disaggregation_role = "null"
+    server._generation_allowed = asyncio.Event()
+    server._generation_allowed.set()
     server._default_stop_token_ids = ()
     server._topk_budget_warnings = set()
     server._topk_coverage_warnings = set()
@@ -760,7 +764,7 @@ async def test_generate_nonempty_abort_preserves_complete_records(sglang_server_
 @pytest.mark.parametrize("top_k", [-1, 2])
 async def test_generate_pd_prefill_leg_skips_discarded_topk_extraction(sglang_server_module, monkeypatch, top_k):
     monkeypatch.setenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", "1")
-    # Prefill returns a non-empty output_ids without top-k/mask buffers; its TokenOutput is discarded.
+    # Prefill returns non-empty output_ids without top-k/mask buffers. Decode owns those records.
     prefill, prefill_requests = _server_with_response(sglang_server_module, [6], {}, k=2, finish="length")
     prefill._disaggregation_role = "prefill"
     prefill._pd_bootstrap_host = "127.0.0.1"
@@ -793,6 +797,52 @@ async def test_generate_pd_prefill_leg_skips_discarded_topk_extraction(sglang_se
     assert out.token_ids == [6] and out.stop_reason == "stop"
     assert not prefill._topk_budget_warnings
     np.testing.assert_array_equal(out.extra_fields["response_topk_ids"], [[1, 6]])
+
+
+@pytest.mark.asyncio
+async def test_generate_pd_routes_waits_for_resume_and_joins_both_legs(sglang_server_module, monkeypatch):
+    module = ModuleType("sglang.srt.state_capturer.routed_experts")
+
+    def extract(output):
+        return np.frombuffer(base64.b64decode(output["meta_info"]["routed_experts"]), dtype=np.int32)
+
+    module.extract_routed_experts_from_meta_info = extract
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    routes = np.arange(4 * 2 * 3, dtype=np.int32).reshape(4, 2, 3)
+    p_meta = {"routed_experts": base64.b64encode(routes[:3].tobytes()).decode()}
+    d_meta = {
+        "routed_experts": base64.b64encode(routes[3:].tobytes()).decode(),
+        "output_token_logprobs": _token_logprobs([6, 7], [-0.5, -1.0]),
+    }
+    prefill, p_requests = _server_with_response(sglang_server_module, [6], p_meta, k=0, finish="length")
+    decode, d_requests = _server_with_response(sglang_server_module, [6, 7], d_meta, k=0)
+    for server, role in ((prefill, "prefill"), (decode, "decode")):
+        server._disaggregation_role = role
+        server.config = sglang_server_module.RolloutConfig(
+            name="sglang", max_model_len=64, enable_rollout_routing_replay=True
+        )
+        server.model_config.hf_config.text_config = SimpleNamespace(num_hidden_layers=2, num_experts_per_tok=3)
+
+    submitted = []
+
+    def submit(*args, **kwargs):
+        submitted.append(kwargs["bootstrap_room"])
+        return decode.generate(*args, **kwargs)
+
+    prefill._pd_bootstrap_host = "127.0.0.1"
+    prefill._disaggregation_bootstrap_port = 12345
+    prefill._pd_decode_peers = [SimpleNamespace(generate=SimpleNamespace(remote=submit))]
+    prefill._generation_allowed.clear()
+    task = asyncio.create_task(prefill.generate([1, 2, 3], {"max_tokens": 2, "logprobs": True}, "pd-rr"))
+    await asyncio.sleep(0)
+    assert not submitted and not p_requests
+    prefill._generation_allowed.set()
+    result = await asyncio.wait_for(task, timeout=5)
+    assert submitted == [p_requests[0].bootstrap_room] == [d_requests[0].bootstrap_room]
+    assert p_requests[0].return_routed_experts and d_requests[0].return_routed_experts
+    assert p_requests[0].routed_experts_start_len == 0 and d_requests[0].routed_experts_start_len == 3
+    np.testing.assert_array_equal(result.routed_experts, routes)
+    assert result.token_ids == [6, 7] and result.log_probs == [-0.5, -1.0]
 
 
 @pytest.mark.asyncio

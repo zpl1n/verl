@@ -1,0 +1,306 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Run the SGLang adapter with two local TP pairs, no accelerator or server."""
+
+import asyncio
+import importlib.util
+import sys
+import threading
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+import pytest
+
+
+class Pair:
+    """A two-rank collective. Every participant must reach each barrier."""
+
+    def __init__(self):
+        self.barrier = threading.Barrier(2, timeout=5)
+        self.values = [None, None]
+
+    def exchange(self, rank, value):
+        self.values[rank] = value
+        self.barrier.wait()
+        result = self.values.copy()
+        self.barrier.wait()
+        return result
+
+    def mesh(self, local, first=0):
+        return NS(
+            mesh=NS(size=lambda: (2,), tolist=lambda: [first, first + 1]),
+            get_local_rank=lambda: local,
+            get_group=lambda: (self, local),
+            size=lambda: 2,
+        )
+
+
+class Mesh(dict):
+    device_type = "cpu"
+
+
+def gather_object(*, obj, object_gather_list, dst, group):
+    pair, rank = group
+    values = pair.exchange(rank, obj)
+    if rank == 0:
+        assert dst in (0, 2)
+        object_gather_list[:] = values
+    else:
+        assert object_gather_list is None
+
+
+def all_reduce(flag, *, op, group):
+    pair, rank = group
+    flag[0] = max(pair.exchange(rank, flag[0]))
+
+
+class Flag(list):
+    def item(self):
+        return self[0]
+
+
+class Tensor:
+    nbytes = 12
+
+    def __init__(self, rank):
+        self.rank = rank
+        self.device = NS(type="cpu")
+
+    def detach(self):
+        return self
+
+    def to(self, device, non_blocking):
+        assert device == 0 and non_blocking
+        live = Tensor(self.rank)
+        live.device = NS(type="npu")
+        return live
+
+
+def serialize(value):
+    # Handles never keep storage alive. Serialize each consumer payload independently.
+    return NS(tensors=value) if isinstance(value, list) else weakref.ref(value)
+
+
+async def buckets(weights, size, **kwargs):
+    assert size == 1 << 20
+    for entry in weights:
+        yield [entry]
+
+
+@pytest.fixture
+def rollout(monkeypatch):
+    dist = NS(gather_object=gather_object, all_reduce=all_reduce, ReduceOp=NS(MAX="max"))
+    sgl = "verl.workers.rollout.sglang"
+    imports = {
+        "ray": NS(),
+        "torch": NS(distributed=dist, tensor=lambda values, **kw: Flag(values), int32=int),
+        "torch.distributed": dist,
+        "torch.distributed.device_mesh": NS(DeviceMesh=object, init_device_mesh=None),
+        "sglang.srt.utils": NS(MultiprocessingSerializer=NS(serialize=serialize)),
+        "sglang.srt.utils.patch_torch": NS(monkey_patch_torch_reductions=lambda: None),
+        "sglang.srt.weight_sync.utils": NS(
+            _preprocess_tensor_for_update_weights=lambda t: Tensor(t.rank + 10),
+            update_weights=AsyncMock(),
+        ),
+        "sglang.srt.managers.io_struct": NS(UpdateWeightsFromTensorReqInput=NS),
+        "sglang.srt.model_executor.model_runner_components.weight_updater": NS(LocalSerializedTensor=NS),
+        "verl.utils.distributed.device": NS(get_device_id=lambda: 0, is_npu_available=True),
+        "verl.utils.distributed.net_utils": NS(is_valid_ipv6_address=None),
+        "verl.workers.config": NS(HFModelConfig=object, RolloutConfig=object),
+        "verl.workers.rollout.base": NS(BaseRollout=object),
+        f"{sgl}.http_server_engine": NS(AsyncHttpServerAdapter=None),
+        f"{sgl}.patch.quant_refit_patch": NS(LOADER_FQN="quant"),
+        f"{sgl}.utils.delta_loader": NS(LOADER_FQN="delta"),
+        f"{sgl}.utils.quant_utils": NS(
+            resolve_sglang_quantization_config=lambda c, m: c.quantization,
+            uses_sglang_refit_loader=lambda q: q == "refit",
+        ),
+        f"{sgl}.utils.sglang_utils": NS(
+            DEEPSEEK_V4_FUSION_GROUPS=(),
+            SGLANG_LORA_NAME="",
+            get_named_tensor_buckets=buckets,
+            lora_base_kept_on_sleep=None,
+            lora_rank_of=lambda m: m.lora_rank,
+            normalize_peft_config_for_sglang=None,
+        ),
+    }
+    for key, value in imports.items():
+        monkeypatch.setitem(sys.modules, key, value)
+    path = Path(__file__).resolve().parents[4] / "verl/workers/rollout/sglang/sglang_rollout.py"
+    spec = importlib.util.spec_from_file_location("rollout_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def adapters(rollout):
+    tp, dp = [Pair(), Pair()], [Pair(), Pair()]
+    for rank in range(4):
+        replica, local = divmod(rank, 2)
+        worker = object.__new__(rollout.ServerAdapter)
+        worker.replica_rank = 0
+        worker.device_mesh = Mesh(infer_tp=tp[replica].mesh(local, 2 * replica), dp=dp[local].mesh(replica))
+        worker._init_server_adapter = AsyncMock()
+        worker._pd_role, worker._pd_tp_local_rank = ("prefill", "decode")[replica], local
+        worker.config = NS(
+            quantization=None,
+            mtp=None,
+            pipeline_model_parallel_size=1,
+            data_parallel_size=1,
+            tensor_model_parallel_size=2,
+            disaggregation=NS(decode_tensor_model_parallel_size=2),
+            checkpoint_engine=NS(update_weights_bucket_megabytes=1),
+        )
+        worker.model_config = NS(hf_config=NS(model_type="qwen4_moe"), lora_rank=0)
+        worker.server_actor = NS(set_global_steps=NS(remote=AsyncMock()))
+        worker._engine = None
+        if local == 0:
+            worker._engine = NS(
+                begin_weight_update=AsyncMock(return_value={"success": True}),
+                end_weight_update=AsyncMock(return_value={"success": True}),
+                update_weights_from_tensor=AsyncMock(return_value={"success": True}),
+                flush_cache=AsyncMock(return_value={"text": "Cache flushed."}),
+            )
+        yield worker
+
+
+def run_update(workers, wire_format="named_tensors", count=2):
+    def run(rank):
+        weights = [(f"{i}.base_layer.weight", Tensor(rank)) for i in range(count)]
+        if wire_format == "delta_flush":
+            weights = [([weight], bool(i)) for i, weight in enumerate(weights)]
+        try:
+            asyncio.run(workers[rank].update_weights(iter(weights), global_steps=8, wire_format=wire_format))
+        except RuntimeError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(run, range(4)))
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+def test_ipc_trace_only_after_collective_publication(rollout, monkeypatch, capsys, flag):
+    monkeypatch.setenv("UA_QWEN4_TRACE", flag)
+    workers = list(adapters(rollout))
+    assert run_update(workers) == [None] * 4
+    expected = [
+        f"UA_QWEN4_TRACE event=ipc role={role} replica=0 version=8 buckets=2 leader_bytes=24"
+        for role in ("decode", "prefill")
+    ]
+    assert sorted(capsys.readouterr().out.splitlines()) == (expected if flag == "1" else [])
+    workers[2].server_actor.set_global_steps.remote.side_effect = RuntimeError("publish failed")
+    assert all("publish" in err or "set_global_steps" in err for err in run_update(workers))
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pd", [False, True])
+def test_ipc_storage_and_rank_order(rollout, pd):
+    workers = list(adapters(rollout))
+    if not pd:
+        for worker in workers:
+            worker._pd_role = None
+
+    def consumer(tp0):
+        async def post(req):
+            await asyncio.sleep(0)
+            assert req.load_format is None and not req.flush_cache
+            first, second = req.serialized_named_tensors
+            assert first is not second
+            for payload in (first, second):
+                [(name, handles)] = payload.tensors
+                assert name in {"0.weight", "1.weight"}
+                assert [ref().rank for ref in handles.values] == [10 + tp0, 11 + tp0]
+                assert all(ref().device.type == "npu" for ref in handles.values)
+            return {"success": True}
+
+        return post
+
+    for rank in (0, 2):
+        workers[rank]._engine.update_weights_from_tensor.side_effect = consumer(rank)
+    assert run_update(workers) == [None] * 4
+    rollout.sgl_update_weights.assert_not_called()
+    for rank in (0, 2):
+        engine = workers[rank]._engine
+        assert engine.update_weights_from_tensor.await_count == 2
+        engine.flush_cache.assert_awaited_once()
+        workers[rank].server_actor.set_global_steps.remote.assert_awaited_once_with(8)
+
+
+@pytest.mark.parametrize(
+    "stage", ["begin_weight_update", "update_weights_from_tensor", "end_weight_update", "flush_cache"]
+)
+def test_failed_decode_blocks_publication_on_both_servers(rollout, stage):
+    workers = list(adapters(rollout))
+    getattr(workers[2]._engine, stage).return_value = {} if stage == "flush_cache" else {"success": False}
+    errors = run_update(workers)
+    assert all(stage in error for error in errors)
+    for worker in workers:
+        worker.server_actor.set_global_steps.remote.assert_not_called()
+    workers[0]._engine.end_weight_update.assert_awaited_once()
+    if stage == "update_weights_from_tensor":
+        workers[0]._engine.update_weights_from_tensor.assert_awaited_once()
+
+
+def test_empty_weights_do_not_publish(rollout):
+    workers = list(adapters(rollout))
+    assert all("empty" in error for error in run_update(workers, count=0))
+    for worker in workers[::2]:
+        worker._engine.end_weight_update.assert_awaited_once()
+        worker._engine.flush_cache.assert_not_called()
+        worker.server_actor.set_global_steps.remote.assert_not_called()
+
+
+def test_non_leader_serialization_failure_stops_all_ranks(rollout):
+    workers = list(adapters(rollout))
+
+    def preprocess(tensor):
+        if tensor.rank == 3:
+            raise RuntimeError("serialize failed")
+        return tensor
+
+    rollout._preprocess_tensor_for_update_weights = preprocess
+    assert all("serialize" in error for error in run_update(workers))
+    for worker in workers[::2]:
+        worker._engine.update_weights_from_tensor.assert_not_called()
+        worker.server_actor.set_global_steps.remote.assert_not_called()
+
+
+def test_delta_wire_preserves_loader_and_final_flush(rollout):
+    workers = list(adapters(rollout))
+    for worker in workers:
+        worker._pd_role = None
+    assert run_update(workers, "delta_flush") == [None] * 4
+    for worker in workers[::2]:
+        requests = [call.args[0] for call in worker._engine.update_weights_from_tensor.await_args_list]
+        assert [(req.load_format, req.flush_cache) for req in requests] == [("delta", False), ("delta", True)]
+
+
+@pytest.mark.parametrize("other", ["gpu", "model", "pp", "asymmetric", "quantized", "lora"])
+def test_other_updates_still_use_sglang(rollout, other):
+    worker = next(adapters(rollout))
+    if other == "gpu":
+        rollout.is_npu_available = False
+    elif other == "model":
+        worker.model_config.hf_config.model_type = "other"
+    elif other == "pp":
+        worker.config.pipeline_model_parallel_size = 2
+    elif other == "asymmetric":
+        worker.config.disaggregation.decode_tensor_model_parallel_size = 1
+    elif other == "quantized":
+        worker.config.quantization = "refit"
+    else:
+        worker.model_config.lora_rank = 2
+    asyncio.run(worker.update_weights(iter([("weight", Tensor(0))])))
+    rollout.sgl_update_weights.assert_awaited_once()

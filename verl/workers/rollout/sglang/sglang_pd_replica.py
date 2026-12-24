@@ -15,6 +15,7 @@
 asymmetric TP supported. MVP: prefill_replicas=1, whole replica on one node."""
 
 import asyncio
+import json
 import logging
 import os
 import uuid
@@ -36,6 +37,84 @@ from verl.workers.rollout.sglang.async_sglang_server import (
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+
+def _npu_worker_info(_, rank: int):
+    """Run inside the training actor. Ray IDs are physical, torch device indices are process-local."""
+    from verl.utils.distributed.device import get_torch_device
+
+    context = ray.get_runtime_context()
+    if int(os.environ["RANK"]) != rank or int(os.environ["WORLD_SIZE"]) != 8:
+        raise ValueError(f"NPU PD expected eight workers in rank order, mismatch at rank {rank}")
+    visible = os.environ.get(visible_devices_keyword, "").split(",")
+    if len(visible) not in (1, 8) or not all(x.isascii() and x.isdecimal() for x in visible):
+        raise ValueError(f"Invalid {visible_devices_keyword} for NPU PD rank {rank}: {visible}")
+    devices = tuple(map(int, visible))
+    runtime = get_torch_device()
+    # Ray's RPC thread may default to device 0. Verify the training actor's binding against Ray below.
+    local = int(os.environ["LOCAL_RANK"]) if len(devices) == 8 else int(os.getenv("LOCAL_RANK", "0"))
+    expected = rank if len(devices) == 8 else 0
+    if runtime.device_count() != len(devices) or local != expected:
+        raise ValueError(f"NPU PD rank {rank} expected local rank {expected}, got {local}, visible={visible}")
+    assigned = context.get_accelerator_ids().get("NPU", [])
+    if len(assigned) != 1 or int(assigned[0]) != devices[local]:
+        raise ValueError(f"NPU PD rank {rank} uses device {devices[local]}, Ray assigned {assigned}")
+    return context.get_node_id(), devices, ray.util.get_node_ip_address().strip("[]")
+
+
+def _npu_server_devices(infos) -> str:
+    """Keep the transfer engine's GPU indices equal to physical device IDs on both servers."""
+    if len(infos) != 8 or len({(node, ip) for node, _, ip in infos}) != 1:
+        raise ValueError("NPU PD requires eight workers on one Ray node")
+    lists = [devices for _, devices, _ in infos]
+    if all(len(devices) == 1 for devices in lists):
+        physical = [devices[0] for devices in lists]
+    elif len(lists[0]) == 8 and all(devices == lists[0] for devices in lists):
+        physical = lists[0]
+    else:
+        raise ValueError("NPU PD requires identical shared visibility or one device per worker")
+    if len(set(physical)) != 8:
+        raise ValueError(f"NPU PD ranks overlap on physical devices {physical}")
+    # With ASCEND_NPU_PHY_ID=-1 Mooncake uses SGLang's gpu_id. A decode-only visibility
+    # mask would renumber 4..7 to 0..3. Never sort or silently remap a trainer's IPC source.
+    if list(physical) != list(range(8)):
+        raise ValueError(f"NPU PD requires physical devices 0..7 in trainer rank order, got {physical}")
+    logger.info("NPU PD physical devices in TP order: prefill=%s decode=%s", physical[:4], physical[4:])
+    return ",".join(map(str, physical))
+
+
+def _memfabric_env() -> dict[str, str]:
+    env = {
+        key: os.environ.get(key, "")
+        for key in ("MC_USE_TENT", "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE", "MF_PROTOCOL", "MC_TENT_CONF")
+    }
+    if env["MC_USE_TENT"] != "1" or env["ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE"].lower() != "true":
+        raise ValueError("NPU PD requires MC_USE_TENT=1 and ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true")
+    if env["MF_PROTOCOL"] not in ("device_sdma", "device_urma"):
+        raise ValueError("NPU PD requires MF_PROTOCOL=device_sdma or device_urma")
+    for key, expected in (("SGLANG_MOONCAKE_TRANSFER_ENGINE", "te"), ("ASCEND_NPU_PHY_ID", "-1")):
+        if os.environ.get(key, expected) != expected:
+            raise ValueError(f"NPU PD requires {key}={expected}")
+        env[key] = expected
+    for key in ("MC_FORCE_TCP", "MF_DATA_OP_TYPE", "SGLANG_MF_SPLIT_PROTOCOLS", "MOONCAKE_PROTOCOL"):
+        if os.environ.get(key):
+            raise ValueError(f"Unset {key} for the NPU PD MemFabric path")
+    for key in ("SGLANG_HOST_IP", "MF_TRANSFER_TIMEOUT"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    path = env["MC_TENT_CONF"]
+    if not os.path.isabs(path) or not os.path.isfile(path) or not os.access(path, os.R_OK):
+        raise ValueError("NPU PD requires a readable absolute MC_TENT_CONF path")
+    try:
+        with open(path, encoding="utf-8") as f:
+            conf = json.load(f)
+        memfabric = conf["transports"]["memfabric"]["enable"]
+        policies = [rule["transports"] for rule in conf["policy"] if rule["segment_type"] == "memory"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Invalid MC_TENT_CONF for NPU PD") from exc
+    if memfabric is not True or not policies or any(routes != ["memfabric"] for routes in policies):
+        raise ValueError("MC_TENT_CONF must enable MemFabric and route memory exclusively over memfabric")
+    return env
 
 
 class SGLangPDReplica(SGLangReplica):
@@ -93,28 +172,84 @@ class SGLangPDReplica(SGLangReplica):
         self._prefill_server_address: Optional[str] = None
         self._decode_server_addresses: list[str] = []
         self._bootstrap_port: Optional[int] = None
+        self._pd_lifecycle_lock = asyncio.Lock()
+        self._pause_failed = False
+
+    @staticmethod
+    async def _set_group_paused(servers: list[ActorHandle], *, paused: bool) -> None:
+        async def change(server):
+            # Submit inside a task so even a synchronous Ray error cannot skip other peers.
+            rpc = server.abort_all_requests if paused else server.resume_generation
+            await rpc.remote()
+
+        group = asyncio.gather(*(change(server) for server in servers), return_exceptions=True)
+        # Cancellation must not let another transition race outstanding remote calls.
+        cancelled = None
+        while not group.done():
+            try:
+                await asyncio.shield(group)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+        for result in group.result():
+            if isinstance(result, BaseException):
+                raise result
+
+    async def abort_all_requests(self, reject_request: bool = False):
+        """Stop prefill before pausing the independent decode engines."""
+        if reject_request:
+            logger.warning("SGLang PD ignores reject_request=True. New requests wait until generation resumes.")
+        async with self._pd_lifecycle_lock:
+            self._pause_failed = True
+            await self._set_group_paused(self._prefill_servers, paused=True)
+            await self._set_group_paused(self._decode_servers, paused=True)
+            self._pause_failed = False
+
+    async def resume_generation(self):
+        """Only reopen prefill once every configured decoder has resumed."""
+        async with self._pd_lifecycle_lock:
+            if not self._prefill_servers and not self._decode_servers:
+                return
+            if self._pause_failed:
+                raise RuntimeError("SGLang PD pause did not complete. Retry abort_all_requests before resuming.")
+            if len(self._prefill_servers) != self._n_prefill or len(self._decode_servers) != self._n_decode:
+                raise RuntimeError("Cannot resume an incomplete SGLang PD replica")
+            await self._set_group_paused(self._decode_servers, paused=False)
+            await self._set_group_paused(self._prefill_servers, paused=False)
 
     async def launch_servers(self):
         assert len(self.workers) == self.world_size
-        assert not is_torch_npu_available(check_device=False), "PD on NPU not validated"
-
-        worker_infos = await asyncio.gather(
-            *[
-                worker.__ray_call__.remote(
-                    lambda self: (
-                        ray.get_runtime_context().get_node_id(),
-                        os.environ[visible_devices_keyword],
-                        ray.util.get_node_ip_address().strip("[]"),
+        npu = visible_devices_keyword == "ASCEND_RT_VISIBLE_DEVICES"
+        opt_in = (self.config.custom or {}).get("qwen4_npu_pd") is True
+        npu_env = None
+        if npu or is_torch_npu_available(check_device=False) or opt_in:
+            if not (npu and opt_in):
+                raise NotImplementedError("Experimental NPU PD requires Ascend and rollout.custom.qwen4_npu_pd=True")
+            npu_env = _memfabric_env()
+            self._validate_npu_config()
+            worker_infos = await asyncio.gather(
+                *(worker.__ray_call__.remote(_npu_worker_info, rank) for rank, worker in enumerate(self.workers))
+            )
+            prefill_devs = _npu_server_devices(worker_infos)
+        else:
+            worker_infos = await asyncio.gather(
+                *[
+                    worker.__ray_call__.remote(
+                        lambda self: (
+                            ray.get_runtime_context().get_node_id(),
+                            os.environ[visible_devices_keyword],
+                            ray.util.get_node_ip_address().strip("[]"),
+                        )
                     )
-                )
-                for worker in self.workers
-            ]
-        )
+                    for worker in self.workers
+                ]
+            )
+            prefill_devs = self._collect_cuda_devices(worker_infos[: self._prefill_tp])
 
         prefill_end = self._prefill_tp
         prefill_workers = self.workers[0:prefill_end]
         prefill_node_id = worker_infos[0][0]
-        prefill_devs = self._collect_cuda_devices(worker_infos[0:prefill_end])
 
         bootstrap_port = self.config.disaggregation.bootstrap_port
         reservation_id = uuid.uuid4().hex
@@ -135,6 +270,7 @@ class SGLangPDReplica(SGLangReplica):
                 bootstrap_port=self._bootstrap_port,
                 tp=self._prefill_tp,
                 actor_name=f"sglang_server_{self.replica_rank}_0",
+                npu_env=npu_env,
             )
             self._prefill_servers = [prefill_server]
 
@@ -152,7 +288,7 @@ class SGLangPDReplica(SGLangReplica):
                 end = start + self._decode_tp
                 workers_i = self.workers[start:end]
                 node_id_i = worker_infos[start][0]
-                devs_i = self._collect_cuda_devices(worker_infos[start:end])
+                devs_i = prefill_devs if npu else self._collect_cuda_devices(worker_infos[start:end])
 
                 [decode_server] = await self._launch_one(
                     role="decode",
@@ -162,6 +298,7 @@ class SGLangPDReplica(SGLangReplica):
                     bootstrap_port=self._bootstrap_port,
                     tp=self._decode_tp,
                     actor_name=f"sglang_server_decode_{self.replica_rank}_{i}",
+                    npu_env=npu_env,
                 )
                 self._decode_servers.append(decode_server)
 
@@ -219,6 +356,79 @@ class SGLangPDReplica(SGLangReplica):
                     devs.add(int(d))
         return ",".join(str(d) for d in sorted(devs))
 
+    def _validate_npu_config(self):
+        from verl.utils.misc.config import omega_conf_to_dataclass
+        from verl.workers.config import HFModelConfig
+        from verl.workers.rollout.sglang.utils.sglang_utils import lora_rank_of
+
+        cfg = self.config
+        pd = cfg.disaggregation
+        if (
+            self.rollout_mode.value != "hybrid"
+            or self.replica_rank != 0
+            or self.gpus_per_node != 8
+            or (self._n_prefill, self._prefill_tp, self._n_decode, self._decode_tp) != (1, 4, 1, 4)
+            or cfg.data_parallel_size != 1
+            or cfg.pipeline_model_parallel_size != 1
+        ):
+            raise ValueError("NPU PD requires one 8-device hybrid replica, 1P TP4 + 1D TP4, PP=DP=1")
+        if pd.transfer_backend != "mooncake":
+            raise ValueError("NPU PD requires the Mooncake transfer backend")
+        # LLMServerManager passes the raw model DictConfig. Resolve it as SGLangHttpServer does.
+        model = omega_conf_to_dataclass(self.model_config, dataclass_type=HFModelConfig)
+        hf = model.hf_config
+        text = getattr(hf, "text_config", None)
+        dimensions = ("hidden_size", "num_hidden_layers", "num_experts", "num_experts_per_tok")
+        shape = tuple(getattr(text, name, None) for name in dimensions)
+        if getattr(hf, "model_type", None) != "qwen4_moe" or shape != (2048, 40, 256, 8):
+            raise ValueError("NPU PD requires Qwen4-35B-A3B")
+        if (
+            cfg.dtype != "bfloat16"
+            or cfg.load_format != "auto"
+            or cfg.quantization.enabled
+            or any(
+                getattr(config, key, None) is not None
+                for config in (hf, text)
+                for key in ("quantization_config", "compression_config")
+            )
+            or lora_rank_of(model)
+            or model.lora_adapter_path
+            or any(mtp and mtp.enable for mtp in (cfg.mtp, model.mtp))
+        ):
+            raise ValueError(
+                "NPU PD requires a full BF16 checkpoint with load_format=auto and no quantization/LoRA/MTP"
+            )
+        # SGLang merges engine_kwargs last. Reject conflicting overrides for both roles before starting either.
+        protected = {
+            "model_path",
+            "dtype",
+            "load_format",
+            "json_model_override_args",
+            "custom_weight_loader",
+            "base_gpu_id",
+            "gpu_id_step",
+            "tp_size",
+            "dp_size",
+            "pp_size",
+            "ep_size",
+            "nnodes",
+            "node_rank",
+            "dist_init_addr",
+            "enable_lora",
+            "kv_cache_dtype",
+            "mem_fraction_static",
+            "disaggregation_mode",
+            "disaggregation_transfer_backend",
+            "disaggregation_bootstrap_port",
+            "disaggregation_ib_device",
+        }
+        for options in (cfg.engine_kwargs.get("sglang") or {}, pd.prefill_engine_kwargs, pd.decode_engine_kwargs):
+            for key in options:
+                if key in protected or key.startswith(("quantization", "lora_", "speculative_")):
+                    raise ValueError(f"NPU PD does not allow overriding {key}")
+            if options.get("device", "npu") != "npu" or options.get("attention_backend", "ascend") != "ascend":
+                raise ValueError("NPU PD requires device=npu and attention_backend=ascend")
+
     async def _launch_one(
         self,
         role: str,
@@ -228,18 +438,43 @@ class SGLangPDReplica(SGLangReplica):
         bootstrap_port: int,
         tp: int,
         actor_name: str,
+        npu_env: Optional[dict[str, str]] = None,
     ) -> list[ActorHandle]:
         base_gpu_id = 0
-        if os.environ.get(f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}", None):
-            base_gpu_id = (0 + self.replica_rank * self.world_size) % self.gpus_per_node
-
-        pool_config = _dc_replace(self.config, tensor_model_parallel_size=tp)
+        if npu_env is not None:
+            if role == "decode":
+                base_gpu_id = self._prefill_tp
+            env = {
+                **self._get_server_env_vars([node_id]),
+                **npu_env,
+                visible_devices_keyword: cuda_visible_devices,
+            }
+            pd = self.config.disaggregation
+            utilization = getattr(pd, f"{role}_gpu_memory_utilization")
+            engine_kwargs = dict(self.config.engine_kwargs)
+            engine_kwargs["sglang"] = {
+                **(engine_kwargs.get("sglang") or {}),
+                **getattr(pd, f"{role}_engine_kwargs"),
+                "device": "npu",
+                "attention_backend": "ascend",
+            }
+            pool_config = _dc_replace(
+                self.config,
+                tensor_model_parallel_size=tp,
+                gpu_memory_utilization=utilization if utilization is not None else self.config.gpu_memory_utilization,
+                engine_kwargs=engine_kwargs,
+            )
+        else:
+            env = {f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}": "1"}
+            if os.environ.get(f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}", None):
+                base_gpu_id = (0 + self.replica_rank * self.world_size) % self.gpus_per_node
+            pool_config = _dc_replace(self.config, tensor_model_parallel_size=tp)
 
         server = self.server_class.options(
             scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                 node_id=node_id, soft=False
             ),
-            runtime_env={"env_vars": {f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}": "1"}},
+            runtime_env={"env_vars": env},
             name=actor_name,
             max_concurrency=self.config.ray_actor_max_concurrency,
         ).remote(

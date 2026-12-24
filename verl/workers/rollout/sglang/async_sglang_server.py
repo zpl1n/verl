@@ -57,6 +57,7 @@ from verl.utils.profiler import (
 )
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.sglang.utils.pd_routes import join_pd_outputs
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -310,7 +311,8 @@ class SGLangHttpServer:
         logger.info(f"Prepended {cu12_lib} to LD_LIBRARY_PATH for NIXL/UCX dlopen.")
 
     async def launch_server(self, master_address: str = None, master_port: int = None):
-        if self._disaggregation_role != "null":
+        is_npu = get_platform().device_name == "npu"
+        if self._disaggregation_role != "null" and not is_npu:
             self._prepend_cu12_lib_to_ld_library_path()
 
         if self.nnodes > 1:
@@ -332,7 +334,6 @@ class SGLangHttpServer:
 
             if LOADER_FQN not in custom_weight_loader:
                 custom_weight_loader.append(LOADER_FQN)
-        is_npu = get_platform().device_name == "npu"
         if is_npu and engine_kwargs.get("device") is None:
             # torch_npu can make CUDA appear available to SGLang's device detection.
             engine_kwargs["device"] = "npu"
@@ -597,7 +598,11 @@ class SGLangHttpServer:
         image_data: Optional[list[Any]],
         video_data: Optional[list[Any]],
     ) -> TokenOutput:
-        """Fan out paired local-prefill + remote-decode calls and return the decode output."""
+        """Return decode's generated tokens and join the two legs' routing metadata."""
+        # Wait before submitting either leg. Ray dispatches the remote decode
+        # immediately, even if the local prefill coroutine has not started.
+        await self._generation_allowed.wait()
+        global_steps = self.global_steps
         room = secrets.randbits(63)
         decode_peer = self._pd_decode_peers[secrets.randbelow(len(self._pd_decode_peers))]
         prefill_coro = self.generate(
@@ -620,8 +625,14 @@ class SGLangHttpServer:
             bootstrap_port=self._disaggregation_bootstrap_port,
             bootstrap_room=room,
         )
-        _, decode_output = await asyncio.gather(prefill_coro, decode_coro)
-        return decode_output
+        prefill_output, decode_output = await asyncio.gather(prefill_coro, decode_coro)
+        return join_pd_outputs(
+            prefill_output,
+            decode_output,
+            prompt_len=len(prompt_ids),
+            replay=self.config.enable_rollout_routing_replay,
+            global_steps=global_steps,
+        )
 
     def _prepare_sampling_params(
         self, prompt_ids: list[int], sampling_params: dict[str, Any]
@@ -857,8 +868,8 @@ class SGLangHttpServer:
             has_raw_images = False
 
         # PD top-level dispatch: prefill mints a bootstrap_room and fans out
-        # paired local-prefill + remote-decode calls; decode returns the tokens
-        # (prefill only materialises KV and pushes via NIXL). Random peer
+        # paired local-prefill + remote-decode calls. Decode returns the tokens
+        # and prefill supplies the prompt rows for routing replay. Random peer
         # choice avoids systematic skew from heavy-tailed RL prompt lengths.
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and bootstrap_room is None:
             return await self._generate_disaggregated(prompt_ids, sampling_params, request_id, image_data, video_data)
@@ -899,6 +910,10 @@ class SGLangHttpServer:
 
         if self.config.enable_rollout_routing_replay:
             request["return_routed_experts"] = True
+            if self._disaggregation_role == "decode" and bootstrap_room is not None:
+                # SGLang 1.0.0 also reads the unpopulated prompt slots unless the
+                # caller explicitly starts at the first decode input.
+                request["routed_experts_start_len"] = len(prompt_ids)
 
         # SGLang's scheduler rejects disagg-mode requests without bootstrap_room.
         if bootstrap_room is not None:
@@ -932,12 +947,13 @@ class SGLangHttpServer:
         finish_reason = finish_reason["type"] if finish_reason else None
         extra_fields = {"global_steps": self.global_steps}
 
-        # The PD prefill leg only materializes KV and hands off first-token state; its output is discarded.
+        # Decode already includes the handoff token and its logprob. Only prefill
+        # ran the prompt tokens, so retain their routes without parsing top-k here.
         if is_pd_prefill_leg:
             return TokenOutput(
                 token_ids=[],
                 log_probs=None,
-                routed_experts=None,
+                routed_experts=self._extract_routed_experts(output),
                 stop_reason=finish_reason,
                 extra_fields=extra_fields,
             )
