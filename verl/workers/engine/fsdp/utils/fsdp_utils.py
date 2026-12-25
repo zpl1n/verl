@@ -1323,6 +1323,7 @@ def unfuse_moe_params(weights, model_type: str | None = None):
         # index a 2D tensor as 3D during TP slicing.
         if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
             yield name, tensor
+            del tensor
             continue
 
         if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
@@ -1331,12 +1332,16 @@ def unfuse_moe_params(weights, model_type: str | None = None):
             for expert_id in range(tensor.size(0)):
                 yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
                 yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
+            # Both views pin the packed all-gather until the next iteration.
+            del gate, up, tensor
             continue
 
         if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
             base = name.removesuffix(".down_proj")
             for expert_id in range(tensor.size(0)):
                 yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
+            del tensor
             continue
 
         yield name, tensor
+        del tensor

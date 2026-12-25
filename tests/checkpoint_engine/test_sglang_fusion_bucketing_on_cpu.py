@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import weakref
 
 import pytest
 import torch
@@ -42,6 +43,27 @@ def test_deepseek_v4_fusion_group_stays_in_one_bucket(group):
 def test_fusion_grouping_is_opt_in_for_non_deepseek_models():
     name = "model.layers.7.attn.wq_a.weight"
     assert [[item_name for item_name, _ in bucket] for bucket in _buckets([(name, _tensor(64))])] == [[name]]
+
+
+@pytest.mark.parametrize("size", [1024, 2048])
+def test_full_bucket_released_before_next_gather(size):
+    def collectives():
+        tensor = _tensor(size)
+        previous = weakref.ref(tensor)
+        yield "large", tensor
+        del tensor
+        assert previous() is None
+        yield "small", _tensor(1)
+
+    async def consume():
+        batches = get_named_tensor_buckets(collectives(), 1024)
+        batch = await anext(batches)
+        assert [name for name, _ in batch] == ["large"]
+        del batch
+        assert [name for name, _ in await anext(batches)] == ["small"]
+        assert await anext(batches, None) is None
+
+    asyncio.run(consume())
 
 
 def test_deepseek_v4_incomplete_group_fails_loudly():

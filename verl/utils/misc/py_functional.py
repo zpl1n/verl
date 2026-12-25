@@ -369,10 +369,12 @@ def list_of_dict_to_dict_of_list(list_of_dict: list[dict]):
 
 
 async def ensure_async_iterator(iterable):
-    """Convert an iterable to an async iterator."""
+    """Adapt the iterator without retaining the previous item during the next fetch."""
     if hasattr(iterable, "__aiter__"):
         async for item in iterable:
             yield item
+            del item
     else:
         for item in iterable:
             yield item
+            del item

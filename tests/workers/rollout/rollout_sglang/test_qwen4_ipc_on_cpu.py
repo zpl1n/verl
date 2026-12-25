@@ -151,6 +151,7 @@ def adapters(rollout):
         replica, local = divmod(rank, 2)
         worker = object.__new__(rollout.ServerAdapter)
         worker.replica_rank = 0
+        worker.rollout_rank = rank
         worker.device_mesh = Mesh(infer_tp=tp[replica].mesh(local, 2 * replica), dp=dp[local].mesh(replica))
         worker._init_server_adapter = AsyncMock()
         worker._pd_server_index = 0
@@ -253,11 +254,14 @@ def test_ipc_storage_and_rank_order(rollout, pd):
 @pytest.mark.parametrize(
     "stage", ["begin_weight_update", "update_weights_from_tensor", "end_weight_update", "flush_cache"]
 )
-def test_failed_decode_blocks_publication_on_both_servers(rollout, stage):
+def test_failed_decode_blocks_publication_on_both_servers(rollout, stage, caplog):
     workers = list(adapters(rollout))
     getattr(workers[2]._engine, stage).return_value = {} if stage == "flush_cache" else {"success": False}
     errors = run_update(workers)
     assert all(stage in error for error in errors)
+    origins = [r for r in caplog.records if "Qwen4 IPC failure" in r.getMessage()]
+    assert len(origins) == 1 and origins[0].exc_info is not None
+    assert f"stage={stage} replica=0 rollout_rank=2" in origins[0].getMessage()
     for worker in workers:
         worker.server_actor.set_global_steps.remote.assert_not_called()
     workers[0]._engine.end_weight_update.assert_awaited_once()

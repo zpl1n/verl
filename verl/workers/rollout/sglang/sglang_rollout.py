@@ -372,6 +372,14 @@ class ServerAdapter(BaseRollout):
         try:
             yield
         except (Exception, asyncio.CancelledError) as exc:
+            # Ray can surface a peer's collective failure before the originating
+            # rank. Preserve its traceback locally without another collective.
+            logger.exception(
+                "Qwen4 IPC failure stage=%s replica=%s rollout_rank=%s",
+                stage,
+                self.replica_rank,
+                self.rollout_rank,
+            )
             error = exc
 
         # Other TP groups (including the paired PD role) must not enter the next
