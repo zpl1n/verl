@@ -79,7 +79,7 @@ def _npu_server_devices(infos) -> str:
     # mask would renumber 4..7 to 0..3. Never sort or silently remap a trainer's IPC source.
     if list(physical) != list(range(8)):
         raise ValueError(f"NPU PD requires physical devices 0..7 in trainer rank order, got {physical}")
-    logger.info("NPU PD physical devices in TP order: prefill=%s decode=%s", physical[:4], physical[4:])
+    logger.info("NPU PD physical devices in trainer rank order: %s", physical)
     return ",".join(map(str, physical))
 
 
@@ -222,6 +222,9 @@ class SGLangPDReplica(SGLangReplica):
         assert len(self.workers) == self.world_size
         npu = visible_devices_keyword == "ASCEND_RT_VISIBLE_DEVICES"
         opt_in = (self.config.custom or {}).get("qwen4_npu_pd") is True
+        switch_interval = (self.config.custom or {}).get("qwen4_pd_switch_interval", 0)
+        if type(switch_interval) is not int or switch_interval < 0 or (switch_interval and not opt_in):
+            raise ValueError("qwen4_pd_switch_interval requires Qwen4 NPU PD and a nonnegative integer")
         npu_env = None
         if npu or is_torch_npu_available(check_device=False) or opt_in:
             if not (npu and opt_in):
@@ -253,7 +256,18 @@ class SGLangPDReplica(SGLangReplica):
 
         bootstrap_port = self.config.disaggregation.bootstrap_port
         reservation_id = uuid.uuid4().hex
-        if bootstrap_port is None:
+        if switch_interval and bootstrap_port is None:
+            from verl.workers.rollout.pd_ports import reserve_pd_ports
+
+            ports, _ = await prefill_workers[0].__ray_call__.remote(
+                reserve_pd_ports, reservation_id, worker_infos[0][2], False, [1] * (1 + self._n_decode), []
+            )
+            bootstrap_port = ports[0]
+        elif switch_interval:
+            ports = list(range(bootstrap_port, bootstrap_port + 1 + self._n_decode))
+            if not 0 < bootstrap_port or ports[-1] > 65535:
+                raise ValueError("Insufficient bootstrap ports for switchable PD actors")
+        elif bootstrap_port is None:
             # The bootstrap server listens on the prefill node. Its worker holds the port
             # there until the engines have started, so no other process can take it first.
             bootstrap_port = await prefill_workers[0].__ray_call__.remote(
@@ -295,8 +309,9 @@ class SGLangPDReplica(SGLangReplica):
                     workers=workers_i,
                     node_id=node_id_i,
                     cuda_visible_devices=devs_i,
-                    bootstrap_port=self._bootstrap_port,
+                    bootstrap_port=ports[1 + i] if switch_interval else self._bootstrap_port,
                     tp=self._decode_tp,
+                    device_offset=start,
                     actor_name=f"sglang_server_decode_{self.replica_rank}_{i}",
                     npu_env=npu_env,
                 )
@@ -308,7 +323,10 @@ class SGLangPDReplica(SGLangReplica):
             self._server_address = self._prefill_server_address
             self._server_handle = prefill_server
 
-            await prefill_server.set_pd_peer.remote(list(self._decode_servers), prefill_address)
+            if switch_interval:
+                await prefill_server.set_pd_peer.remote(list(self._decode_servers), prefill_address, ports)
+            else:
+                await prefill_server.set_pd_peer.remote(list(self._decode_servers), prefill_address)
         except BaseException:
             # The launch error is on its way out. The reservation is still given back, so that
             # a retry can bind the port, but a release that fails on its own (its worker may be
@@ -363,15 +381,24 @@ class SGLangPDReplica(SGLangReplica):
 
         cfg = self.config
         pd = cfg.disaggregation
+        allowed = {(1, 4, 1, 4)}
+        if (cfg.custom or {}).get("qwen4_pd_switch_interval", 0):
+            # All actors keep their physical TP group and local IPC destination.
+            # The ingress slot stays fixed while the active roles change.
+            allowed.add((1, 2, 3, 2))
+            if pd.prefill_engine_kwargs != pd.decode_engine_kwargs or (
+                pd.prefill_gpu_memory_utilization != pd.decode_gpu_memory_utilization
+            ):
+                raise ValueError("Switchable NPU PD requires symmetric engine settings")
         if (
             self.rollout_mode.value != "hybrid"
             or self.replica_rank != 0
             or self.gpus_per_node != 8
-            or (self._n_prefill, self._prefill_tp, self._n_decode, self._decode_tp) != (1, 4, 1, 4)
+            or (self._n_prefill, self._prefill_tp, self._n_decode, self._decode_tp) not in allowed
             or cfg.data_parallel_size != 1
             or cfg.pipeline_model_parallel_size != 1
         ):
-            raise ValueError("NPU PD requires one 8-device hybrid replica, 1P TP4 + 1D TP4, PP=DP=1")
+            raise ValueError("NPU PD requires one 8-device hybrid replica, 1P TP4 + 1D TP4 or switchable 1P3D TP2, PP=DP=1")
         if pd.transfer_backend != "mooncake":
             raise ValueError("NPU PD requires the Mooncake transfer backend")
         # LLMServerManager passes the raw model DictConfig. Resolve it as SGLangHttpServer does.
@@ -418,6 +445,7 @@ class SGLangPDReplica(SGLangReplica):
             "kv_cache_dtype",
             "mem_fraction_static",
             "disaggregation_mode",
+            "enable_pd_role_switch",
             "disaggregation_transfer_backend",
             "disaggregation_bootstrap_port",
             "disaggregation_ib_device",
@@ -439,11 +467,11 @@ class SGLangPDReplica(SGLangReplica):
         tp: int,
         actor_name: str,
         npu_env: Optional[dict[str, str]] = None,
+        device_offset: int = 0,
     ) -> list[ActorHandle]:
         base_gpu_id = 0
         if npu_env is not None:
-            if role == "decode":
-                base_gpu_id = self._prefill_tp
+            base_gpu_id = device_offset
             env = {
                 **self._get_server_env_vars([node_id]),
                 **npu_env,
@@ -458,6 +486,10 @@ class SGLangPDReplica(SGLangReplica):
                 "device": "npu",
                 "attention_backend": "ascend",
             }
+            if (self.config.custom or {}).get("qwen4_pd_switch_interval", 0):
+                engine_kwargs["sglang"].update(
+                    enable_pd_role_switch=True, disable_prefill_cuda_graph=True, disable_decode_cuda_graph=True
+                )
             pool_config = _dc_replace(
                 self.config,
                 tensor_model_parallel_size=tp,

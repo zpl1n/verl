@@ -126,9 +126,9 @@ class ServerAdapter(BaseRollout):
         self.local_rank = self.rollout_rank % local_world_size
 
         # Map each trainer rank to its co-located SGLang server so weight-update
-        # IPC handles stay on the GPU where they were created. Offset math
-        # assumes prefill_replicas == 1 (enforced by SGLangPDReplica); if that
-        # ever lifts, update both this block and SGLangPDReplica.launch_servers.
+        # IPC handles stay on the GPU where they were created. _pd_role names
+        # the initial actor slot, even when this server later changes roles.
+        # All supported layouts start with one prefill actor.
         self._pd_role = None
         self._pd_server_index = None
         self._pd_tp_local_rank = None
@@ -451,9 +451,12 @@ class ServerAdapter(BaseRollout):
                     await self.server_actor.set_global_steps.remote(global_steps)
             if trace:
                 # Print only after every leader has acknowledged publication.
+                slot = ""
+                if (getattr(self.config, "custom", None) or {}).get("qwen4_pd_switch_interval"):
+                    slot = f" slot={1 + self._pd_server_index if self._pd_role == 'decode' else 0}"
                 print(
                     f"UA_QWEN4_TRACE event=ipc role={self._pd_role or 'combined'} replica={self.replica_rank} "
-                    f"version={global_steps} buckets={bucket_count} leader_bytes={leader_bytes}",
+                    f"version={global_steps} buckets={bucket_count} leader_bytes={leader_bytes}{slot}",
                     flush=True,
                 )
 

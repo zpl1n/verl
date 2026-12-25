@@ -367,6 +367,7 @@ def sglang_server_module(monkeypatch):
                 object(),
             ),
             "GenerateReqInput": _GenerateRequest,
+            "PdRoleSwitchReqInput": SimpleNamespace,
         },
         "sglang.srt.managers.tokenizer_manager": {"ServerStatus": object()},
     }
@@ -400,6 +401,8 @@ def _server_with_response(server_module, output_ids, meta_info, *, k, finish="st
 
     server = object.__new__(server_module.SGLangHttpServer)
     server._disaggregation_role = "null"
+    server._pd_decode_peers = []
+    server._pd_routes = None
     server._generation_allowed = asyncio.Event()
     server._generation_allowed.set()
     server._default_stop_token_ids = ()
@@ -843,6 +846,55 @@ async def test_generate_pd_routes_waits_for_resume_and_joins_both_legs(sglang_se
     assert p_requests[0].routed_experts_start_len == 0 and d_requests[0].routed_experts_start_len == 3
     np.testing.assert_array_equal(result.routed_experts, routes)
     assert result.token_ids == [6, 7] and result.log_probs == [-0.5, -1.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workers", [2, 3, 4])
+async def test_pd_dispatch_after_role_switch(sglang_server_module, workers):
+    servers = [_server_with_response(sglang_server_module, [], {}, k=2)[0] for _ in range(workers)]
+    calls = []
+    for i, server in enumerate(servers):
+        server._disaggregation_role = "prefill" if i == 0 else "decode"
+        server._disaggregation_bootstrap_port = 8000 + i
+        server.config = SimpleNamespace(enable_rollout_routing_replay=True, custom={"qwen4_pd_switch_interval": 1})
+
+        async def switch(req, actor=server):
+            return SimpleNamespace(success=True, old_role=actor._disaggregation_role, new_role=req.new_role)
+
+        async def generate(ids, params, rid, *, slot=i, actor=server, **kwargs):
+            is_p = actor._disaggregation_role == "prefill"
+            assert rid.endswith("_P" if is_p else "_D")
+            calls.append((slot, is_p, kwargs["bootstrap_room"], kwargs["bootstrap_port"]))
+            return SimpleNamespace(
+                token_ids=[4] if is_p else [4, 5],
+                extra_fields={"global_steps": actor.global_steps},
+                routed_experts=np.full((len(ids) if is_p else 1, 1, 1), slot),
+            )
+
+        server.tokenizer_manager.pd_role_switch = switch
+        server.generate = generate
+
+    peers = [
+        SimpleNamespace(generate=SimpleNamespace(remote=s.generate), change_pd_role=SimpleNamespace(remote=s.change_pd_role))
+        for s in servers[1:]
+    ]
+    front = servers[0]
+    await front.set_pd_peer(peers, "127.0.0.1", list(range(8000, 8000 + workers)))
+    for step in range(3):
+        for server in servers:
+            await server.set_global_steps(step)
+        for _ in range(4):
+            out = await front._generate_disaggregated([1, 2], {}, "req", None, None)
+            p, d = sorted(calls[-2:], key=lambda item: not item[1])
+            assert p[1] and not d[1] and p[2:] == d[2:] and p[3] == 8000 + p[0]
+            assert out.routed_experts[:, 0, 0].tolist() == [p[0], p[0], d[0]]
+        assert sum(s._disaggregation_role == "prefill" for s in servers) == 1 + int(workers > 2 and step == 1)
+        assert (front._disaggregation_role == "decode") == (workers == 2 and step == 1)
+
+    await front.set_global_steps(3)
+    with pytest.raises(RuntimeError, match="not ready"):
+        await front._generate_disaggregated([1, 2], {}, "stale", None, None)
+    assert len(calls) == 24
 
 
 @pytest.mark.asyncio

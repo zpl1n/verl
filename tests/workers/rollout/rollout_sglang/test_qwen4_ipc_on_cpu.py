@@ -153,6 +153,7 @@ def adapters(rollout):
         worker.replica_rank = 0
         worker.device_mesh = Mesh(infer_tp=tp[replica].mesh(local, 2 * replica), dp=dp[local].mesh(replica))
         worker._init_server_adapter = AsyncMock()
+        worker._pd_server_index = 0
         worker._pd_role, worker._pd_tp_local_rank = ("prefill", "decode")[replica], local
         worker.config = NS(
             quantization=None,
@@ -203,6 +204,17 @@ def test_ipc_trace_only_after_collective_publication(rollout, monkeypatch, capsy
     workers[2].server_actor.set_global_steps.remote.side_effect = RuntimeError("publish failed")
     assert all("publish" in err or "set_global_steps" in err for err in run_update(workers))
     assert not capsys.readouterr().out
+
+
+def test_ipc_switch_trace_uses_initial_slot_not_current_role(rollout, monkeypatch, capsys):
+    monkeypatch.setenv("UA_QWEN4_TRACE", "1")
+    workers = list(adapters(rollout))
+    for worker in workers:
+        worker.config.custom = {"qwen4_pd_switch_interval": 1}
+        if worker._pd_role == "decode":
+            worker._pd_server_index = 2
+    assert run_update(workers) == [None] * 4
+    assert sorted(line.split()[-1] for line in capsys.readouterr().out.splitlines()) == ["slot=0", "slot=3"]
 
 
 @pytest.mark.parametrize("pd", [False, True])

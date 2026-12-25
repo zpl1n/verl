@@ -207,6 +207,55 @@ async def test_launch_preserves_worker_order_and_roles(replica, monkeypatch, sha
     assert replica.config.engine_kwargs == {"sglang": {"enable_fp32_lm_head": True}}
 
 
+@pytest.mark.parametrize("tp,count", [(4, 2), (2, 4)])
+async def test_switchable_actors_keep_physical_slots_and_distinct_ports(replica, tp, count):
+    cfg = replica.config
+    cfg.custom["qwen4_pd_switch_interval"] = 1
+    cfg.disaggregation.prefill_gpu_memory_utilization = None
+    cfg.disaggregation.prefill_engine_kwargs = cfg.disaggregation.decode_engine_kwargs = {}
+    cfg.tensor_model_parallel_size = tp
+    cfg.disaggregation.decode_replicas = count - 1
+    replica._n_decode = count - 1
+    replica._prefill_tp = replica._decode_tp = tp
+    servers = [Mock() for _ in range(count)]
+    for i, server in enumerate(servers):
+        server.launch_server.remote = AsyncMock()
+        server.get_server_address.remote = AsyncMock(return_value=("10.0.0.1", 10000 + i))
+        server.set_pd_peer.remote = AsyncMock()
+    replica.server_class.options.return_value.remote.side_effect = servers
+    await replica.launch_servers()
+    ports = list(range(9000, 9000 + count))
+    servers[0].set_pd_peer.remote.assert_awaited_once_with(servers[1:], "10.0.0.1", ports)
+    for slot, call in enumerate(replica.server_class.options.return_value.remote.call_args_list):
+        assert call.kwargs["base_gpu_id"] == slot * tp
+        assert call.kwargs["workers"] == replica.workers[slot * tp : (slot + 1) * tp]
+        assert call.kwargs["disaggregation_bootstrap_port"] == ports[slot]
+        assert call.kwargs["config"].engine_kwargs["sglang"]["enable_pd_role_switch"] is True
+
+
+async def test_switchable_bootstrap_reservations_are_released(replica, monkeypatch):
+    custom = replica.config.custom
+    custom["qwen4_pd_switch_interval"] = 1
+    cfg = replica.config.disaggregation
+    cfg.prefill_gpu_memory_utilization = None
+    cfg.prefill_engine_kwargs = cfg.decode_engine_kwargs = {}
+    cfg.bootstrap_port = None
+    reserve, release = Mock(return_value=([8122, 8124], [])), Mock()
+    monkeypatch.setattr(sys.modules["verl.workers.rollout.pd_ports"], "reserve_pd_ports", reserve, raising=False)
+    monkeypatch.setattr(replica.module, "release_pd_ports", release)
+    await replica.launch_servers()
+    release.assert_called_once_with(replica.workers[0], reserve.call_args.args[1])
+    launches = replica.server_class.options.return_value.remote.call_args_list
+    assert [c.kwargs["disaggregation_bootstrap_port"] for c in launches] == [8122, 8124]
+
+
+async def test_dynamic_pd_rejects_asymmetric_engine_config(replica):
+    replica.config.custom["qwen4_pd_switch_interval"] = 1
+    with pytest.raises(ValueError, match="symmetric"):
+        await replica.launch_servers()
+    replica.server_class.options.assert_not_called()
+
+
 async def test_both_roles_use_one_reserved_port(replica, monkeypatch):
     reserve, release = Mock(return_value=8812), Mock()
     monkeypatch.setattr(replica.module, "reserve_bootstrap_port", reserve)

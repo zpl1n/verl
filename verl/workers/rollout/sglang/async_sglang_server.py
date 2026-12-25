@@ -58,6 +58,7 @@ from verl.utils.profiler import (
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.sglang.utils.pd_routes import join_pd_outputs
+from verl.workers.rollout.sglang.utils.pd_switch import PDRouteTable
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -226,6 +227,7 @@ class SGLangHttpServer:
         self._generation_allowed.set()
 
         # PD peer linkage populated post-launch by SGLangPDReplica.set_pd_peer.
+        self._pd_routes: Optional[PDRouteTable] = None
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_bootstrap_host: Optional[str] = None
 
@@ -284,10 +286,34 @@ class SGLangHttpServer:
         """Get the admin API key protecting SGLang management endpoints."""
         return getattr(self, "_admin_api_key", None)
 
-    async def set_pd_peer(self, decode_peers: list, bootstrap_host: str):
+    async def set_pd_peer(self, decode_peers: list, bootstrap_host: str, bootstrap_ports=None):
         assert isinstance(decode_peers, list) and decode_peers
         self._pd_decode_peers = list(decode_peers)
         self._pd_bootstrap_host = bootstrap_host
+        if bootstrap_ports is not None:
+            if len(bootstrap_ports) != len(decode_peers) + 1:
+                raise ValueError("Expected a bootstrap port per PD actor")
+            self._pd_routes = PDRouteTable(bootstrap_ports, self.config.custom["qwen4_pd_switch_interval"])
+
+    async def change_pd_role(self, old: str, new: str, step: int, prepare: bool):
+        """Run on the original physical actor. Weight-update IPC continues to use the same actor name."""
+        from sglang.srt.managers.io_struct import PdRoleSwitchReqInput
+
+        if self._disaggregation_role != old or self.global_steps != step or not self._generation_allowed.is_set():
+            raise RuntimeError(f"PD actor not ready for {old} -> {new} at step {step}")
+        if old == new:
+            return
+        result = await self.tokenizer_manager.pd_role_switch(PdRoleSwitchReqInput(new_role=new, prepare_only=prepare))
+        if not result.success or (result.old_role, result.new_role) != (old, new):
+            raise RuntimeError(f"PD switch {old} -> {new} failed at step {step}: {result.message}")
+        if not prepare:
+            self._disaggregation_role = new
+            logger.info("PD switch step=%s %s -> %s port=%s", step, old, new, self._disaggregation_bootstrap_port)
+
+    async def _switch_pd_slot(self, slot, old, new, step, prepare):
+        if slot == 0:
+            return await self.change_pd_role(old, new, step, prepare)
+        return await self._pd_decode_peers[slot - 1].change_pd_role.remote(old, new, step, prepare)
 
     def _prepend_cu12_lib_to_ld_library_path(self) -> None:
         """Ray runtime_env.pip installs cu12 into a transient venv, not the usual
@@ -602,36 +628,49 @@ class SGLangHttpServer:
         # Wait before submitting either leg. Ray dispatches the remote decode
         # immediately, even if the local prefill coroutine has not started.
         await self._generation_allowed.wait()
-        global_steps = self.global_steps
+        step = self.global_steps
+        if self._pd_routes is None:
+            decode = 1 + secrets.randbelow(len(self._pd_decode_peers))
+            return await self._generate_pd_pair(
+                0, decode, self._disaggregation_bootstrap_port, step,
+                prompt_ids, sampling_params, request_id, image_data, video_data,
+            )
+        async with self._pd_routes.pair(step, self._switch_pd_slot) as (p, d, port):
+            if self.global_steps != step or not self._generation_allowed.is_set():
+                raise RuntimeError("Generation paused or weights changed during PD switch")
+            result = await self._generate_pd_pair(
+                p, d, port, step, prompt_ids, sampling_params, request_id, image_data, video_data,
+            )
+            if os.getenv("UA_QWEN4_TRACE") == "1":
+                print(f"UA_QWEN4_TRACE event=pd_pair step={step} prefill_slot={p} decode_slot={d}", flush=True)
+            return result
+
+    async def _generate_pd_pair(
+        self, p, d, port, step, prompt_ids, sampling_params, request_id, image_data, video_data,
+    ):
         room = secrets.randbits(63)
-        decode_peer = self._pd_decode_peers[secrets.randbelow(len(self._pd_decode_peers))]
-        prefill_coro = self.generate(
-            prompt_ids,
-            dict(sampling_params),
-            f"{request_id}_P",
-            image_data=image_data,
-            video_data=video_data,
-            bootstrap_host=self._pd_bootstrap_host,
-            bootstrap_port=self._disaggregation_bootstrap_port,
-            bootstrap_room=room,
-        )
-        decode_coro = decode_peer.generate.remote(
-            prompt_ids,
-            dict(sampling_params),
-            f"{request_id}_D",
-            image_data=image_data,
-            video_data=video_data,
-            bootstrap_host=self._pd_bootstrap_host,
-            bootstrap_port=self._disaggregation_bootstrap_port,
-            bootstrap_room=room,
-        )
-        prefill_output, decode_output = await asyncio.gather(prefill_coro, decode_coro)
+
+        async def leg(slot, suffix):
+            # The original prefill actor remains the ingress even while it serves decode.
+            dispatch = self.generate if slot == 0 else self._pd_decode_peers[slot - 1].generate.remote
+            return await dispatch(
+                prompt_ids,
+                dict(sampling_params),
+                f"{request_id}_{suffix}",
+                image_data=image_data,
+                video_data=video_data,
+                bootstrap_host=self._pd_bootstrap_host,
+                bootstrap_port=port,
+                bootstrap_room=room,
+            )
+
+        prefill_output, decode_output = await asyncio.gather(leg(p, "P"), leg(d, "D"))
         return join_pd_outputs(
             prefill_output,
             decode_output,
             prompt_len=len(prompt_ids),
             replay=self.config.enable_rollout_routing_replay,
-            global_steps=global_steps,
+            global_steps=step,
         )
 
     def _prepare_sampling_params(
@@ -871,7 +910,7 @@ class SGLangHttpServer:
         # paired local-prefill + remote-decode calls. Decode returns the tokens
         # and prefill supplies the prompt rows for routing replay. Random peer
         # choice avoids systematic skew from heavy-tailed RL prompt lengths.
-        if self._disaggregation_role == "prefill" and self._pd_decode_peers and bootstrap_room is None:
+        if self._pd_decode_peers and bootstrap_room is None:
             return await self._generate_disaggregated(prompt_ids, sampling_params, request_id, image_data, video_data)
 
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.
