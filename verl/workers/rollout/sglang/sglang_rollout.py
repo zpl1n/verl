@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from contextlib import contextmanager
 from typing import Generator
 
@@ -75,6 +76,39 @@ def _to_ipc_device(tensor: torch.Tensor) -> torch.Tensor:
     """Move a CPU tensor to the device, one at a time: sglang's IPC patch indexes a reducer slot
     that only device tensors have."""
     return tensor.to(get_device_id(), non_blocking=True) if tensor.device.type == "cpu" else tensor
+
+
+_HOST_IPC_LOCK = threading.Lock()
+
+
+def _host_ipc_bucket(live):
+    """Copy weights into one CPU bucket shared with the co-located TP worker."""
+    from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+
+    bucket = FlattenedTensorBucket.empty(
+        names=[name for name, _ in live],
+        dtypes=[t.dtype for _, t in live],
+        shapes=[t.shape for _, t in live],
+        device="cpu",
+    )
+    for (_, dst), (_, src) in zip(bucket.reconstruct_tensors(), live, strict=True):
+        # Finish D2H before handing the storage to a separate process.
+        dst.copy_(src, non_blocking=False)
+    return bucket
+
+
+def _serialize_host_bucket(payload):
+    # Ray and the server start independently, so they cannot depend on the
+    # multiprocessing FD sharer's inherited authkey. Scope this process-wide
+    # setting to synchronous serialization, including the failure path.
+    mp = torch.multiprocessing
+    with _HOST_IPC_LOCK:
+        previous = mp.get_sharing_strategy()
+        try:
+            mp.set_sharing_strategy("file_system")
+            return MultiprocessingSerializer.serialize(payload)
+        finally:
+            mp.set_sharing_strategy(previous)
 
 
 # because chatCompletion is an async method, it makes the whole ray actor be an async actor
@@ -411,7 +445,9 @@ class ServerAdapter(BaseRollout):
                     opened = True
 
             batches = get_named_tensor_buckets(weights, bucket_bytes)
-            flatten = (getattr(self.config, "custom", None) or {}).get("qwen4_flattened_ipc", False)
+            custom = getattr(self.config, "custom", None) or {}
+            flatten = custom.get("qwen4_flattened_ipc", False)
+            host_ipc = custom.get("qwen4_host_ipc", False)
             applied = False
             while True:
                 with self._ipc_phase("serialize"):
@@ -422,26 +458,28 @@ class ServerAdapter(BaseRollout):
                         break
                     # Hold the materialized DTensor storage on every producer until
                     # the corresponding server has finished importing its handles.
-                    live = [
-                        (
-                            _strip_lora_base_layer(name),
-                            _to_ipc_device(_preprocess_tensor_for_update_weights(t.detach())),
-                        )
+                    tensors = (
+                        (_strip_lora_base_layer(name), _preprocess_tensor_for_update_weights(t.detach()))
                         for name, t in batch
-                    ]
-                    # A3 can exhaust NPU IPC events when exporting thousands
-                    # of expert tensors. Pack one handle per rank and bucket.
-                    # A single oversized tensor already uses just one handle.
+                    )
                     packed = None
-                    if flatten and len(live) > 1:
-                        from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+                    if host_ipc:
+                        # Even a single weight needs a host handle in this mode.
+                        live = list(tensors)
+                        packed = _host_ipc_bucket(live)
+                    else:
+                        live = [(name, _to_ipc_device(t)) for name, t in tensors]
+                        if flatten and len(live) > 1:
+                            from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
-                        packed = FlattenedTensorBucket(named_tensors=live)
+                            packed = FlattenedTensorBucket(named_tensors=live)
+                    if packed is not None:
                         payload = {
                             "flattened_tensor": packed.get_flattened_tensor(),
                             "metadata": packed.get_metadata(),
                         }
-                        serialized = (payload["metadata"], MultiprocessingSerializer.serialize(payload))
+                        pack = _serialize_host_bucket if host_ipc else MultiprocessingSerializer.serialize
+                        serialized = (payload["metadata"], pack(payload))
                         del payload
                     else:
                         serialized = [(name, MultiprocessingSerializer.serialize(t)) for name, t in live]
@@ -481,7 +519,8 @@ class ServerAdapter(BaseRollout):
                     slot = f" slot={1 + self._pd_server_index if self._pd_role == 'decode' else 0}"
                 print(
                     f"UA_QWEN4_TRACE event=ipc role={self._pd_role or 'combined'} replica={self.replica_rank} "
-                    f"version={global_steps} buckets={bucket_count} leader_bytes={leader_bytes}{slot}",
+                    f"version={global_steps} buckets={bucket_count} leader_bytes={leader_bytes}{slot}"
+                    f"{' transport=host' if host_ipc else ''}",
                     flush=True,
                 )
 

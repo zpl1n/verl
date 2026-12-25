@@ -73,6 +73,8 @@ class Flag(list):
 
 class Tensor:
     nbytes = 12
+    dtype = "float32"
+    shape = (3,)
 
     def __init__(self, rank):
         self.rank = rank
@@ -270,6 +272,79 @@ def test_flat_ipc_keeps_one_rank_local_handle_until_ack(rollout, monkeypatch, mi
         assert errors == [None] * 4
         for rank in (0, 2):
             workers[rank]._engine.update_weights_from_tensor.assert_awaited_once()
+
+
+@pytest.mark.parametrize("count,fail", [(1, False), (3, False), (2, True)])
+def test_host_ipc_is_rank_local_and_restores_strategy(rollout, monkeypatch, capsys, count, fail):
+    strategy = ["file_descriptor"]
+
+    class HostBucket:
+        @classmethod
+        def empty(cls, *, names, dtypes, shapes, device):
+            assert names == [f"{i}.weight" for i in range(count)]
+            assert dtypes == ["float32"] * count and shapes == [(3,)] * count and device == "cpu"
+            bucket = cls()
+            bucket.names = names
+            bucket.flat = Tensor([])
+            return bucket
+
+        def reconstruct_tensors(self):
+            def copy_(source, *, non_blocking):
+                assert not non_blocking and source.device.type == "cpu"
+                self.flat.rank.append(source.rank)
+
+            return [(name, NS(copy_=copy_)) for name in self.names]
+
+        def get_metadata(self):
+            return self.names
+
+        def get_flattened_tensor(self):
+            return self.flat
+
+    async def together(weights, size):
+        yield list(weights)
+
+    def pack(payload):
+        assert strategy[0] == "file_system"
+        flat = payload["flattened_tensor"]
+        assert flat.device.type == "cpu"
+        if fail and flat.rank[0] == 13:
+            raise RuntimeError("host sharing failed")
+        return weakref.ref(flat)
+
+    def consumer(tp0):
+        async def post(req):
+            await asyncio.sleep(0)
+            assert req.load_format == "flattened_bucket" and not req.flush_cache
+            assert len(req.serialized_named_tensors) == 2
+            for local, ref in enumerate(req.serialized_named_tensors):
+                assert ref().rank == [tp0 + local + 10] * count
+            return {"success": True}
+
+        return post
+
+    mp = NS(get_sharing_strategy=lambda: strategy[0], set_sharing_strategy=lambda s: strategy.__setitem__(0, s))
+    monkeypatch.setattr(rollout.torch, "multiprocessing", mp, raising=False)
+    monkeypatch.setitem(sys.modules, "sglang.srt.weight_sync.tensor_bucket", NS(FlattenedTensorBucket=HostBucket))
+    monkeypatch.setattr(rollout, "get_named_tensor_buckets", together)
+    monkeypatch.setattr(rollout.MultiprocessingSerializer, "serialize", pack)
+    monkeypatch.setenv("UA_QWEN4_TRACE", "1")
+    workers = list(adapters(rollout))
+    for rank, worker in enumerate(workers):
+        worker.config.custom = {"qwen4_host_ipc": True}
+        if rank % 2 == 0:
+            worker._engine.update_weights_from_tensor.side_effect = consumer(rank)
+    errors = run_update(workers, count=count)
+    assert strategy == ["file_descriptor"]
+    if fail:
+        assert all(errors) and "host sharing failed" in errors
+        for rank in (0, 2):
+            workers[rank]._engine.update_weights_from_tensor.assert_not_called()
+            workers[rank].server_actor.set_global_steps.remote.assert_not_called()
+        assert not capsys.readouterr().out
+    else:
+        assert errors == [None] * 4
+        assert capsys.readouterr().out.count("transport=host") == 2
 
 
 @pytest.mark.parametrize("pd", [False, True])
