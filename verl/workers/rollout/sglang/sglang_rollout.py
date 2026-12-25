@@ -411,6 +411,7 @@ class ServerAdapter(BaseRollout):
                     opened = True
 
             batches = get_named_tensor_buckets(weights, bucket_bytes)
+            flatten = (getattr(self.config, "custom", None) or {}).get("qwen4_flattened_ipc", False)
             applied = False
             while True:
                 with self._ipc_phase("serialize"):
@@ -428,9 +429,25 @@ class ServerAdapter(BaseRollout):
                         )
                         for name, t in batch
                     ]
-                    serialized = [(name, MultiprocessingSerializer.serialize(t)) for name, t in live]
+                    # A3 can exhaust NPU IPC events when exporting thousands
+                    # of expert tensors. Pack one handle per rank and bucket.
+                    # A single oversized tensor already uses just one handle.
+                    packed = None
+                    if flatten and len(live) > 1:
+                        from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+
+                        packed = FlattenedTensorBucket(named_tensors=live)
+                        payload = {
+                            "flattened_tensor": packed.get_flattened_tensor(),
+                            "metadata": packed.get_metadata(),
+                        }
+                        serialized = (payload["metadata"], MultiprocessingSerializer.serialize(payload))
+                        del payload
+                    else:
+                        serialized = [(name, MultiprocessingSerializer.serialize(t)) for name, t in live]
                 with self._ipc_phase("update_weights_from_tensor"):
-                    req = self._gather_ipc_request(serialized, load_format=None, flush_cache=False)
+                    fmt = "flattened_bucket" if packed is not None else None
+                    req = self._gather_ipc_request(serialized, load_format=fmt, flush_cache=False)
                     if leader:
                         post = asyncio.create_task(self._engine.update_weights_from_tensor(req))
                         try:
@@ -444,7 +461,7 @@ class ServerAdapter(BaseRollout):
                             bucket_count += 1
                             leader_bytes += sum(t.nbytes for _, t in live)
                 applied = True
-                del batch, live, serialized, req
+                del batch, live, serialized, req, packed
         finally:
             with self._ipc_phase("end_weight_update"):
                 if opened:
@@ -532,6 +549,16 @@ class ServerAdapter(BaseRollout):
         )
         if mesh.get_local_rank() != 0:
             return
+
+        if load_format == "flattened_bucket":
+            # Each PP=1 worker deserializes only its own entry. Reusing a
+            # leader's handle on its peers would select the wrong NPU.
+            metadata, payloads = zip(*gathered, strict=True)
+            if any(layout != metadata[0] for layout in metadata[1:]):
+                raise ValueError("IPC bucket layout mismatch across TP ranks")
+            return UpdateWeightsFromTensorReqInput(
+                serialized_named_tensors=list(payloads), load_format=load_format, flush_cache=flush_cache
+            )
 
         named_tensors = []
         for parts in zip(*gathered, strict=True):

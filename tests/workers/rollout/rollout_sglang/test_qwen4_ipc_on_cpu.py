@@ -185,7 +185,7 @@ def run_update(workers, wire_format="named_tensors", count=2):
             weights = [([weight], bool(i)) for i, weight in enumerate(weights)]
         try:
             asyncio.run(workers[rank].update_weights(iter(weights), global_steps=8, wire_format=wire_format))
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             return str(exc)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -218,9 +218,67 @@ def test_ipc_switch_trace_uses_initial_slot_not_current_role(rollout, monkeypatc
     assert sorted(line.split()[-1] for line in capsys.readouterr().out.splitlines()) == ["slot=0", "slot=3"]
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_flat_ipc_keeps_one_rank_local_handle_until_ack(rollout, monkeypatch, mismatch):
+    class Bucket:
+        def __init__(self, named_tensors):
+            self.names = [name for name, _ in named_tensors]
+            rank = named_tensors[0][1].rank
+            self.flat = Tensor(rank)
+            if mismatch and rank == 13:
+                self.names.reverse()
+
+        def get_metadata(self):
+            return self.names
+
+        def get_flattened_tensor(self):
+            return self.flat
+
+    async def together(weights, size):
+        yield list(weights)
+
+    def pack(payload):
+        return (payload["metadata"], weakref.ref(payload["flattened_tensor"]))
+
+    def consumer(tp0):
+        async def post(req):
+            await asyncio.sleep(0)
+            assert req.load_format == "flattened_bucket" and not req.flush_cache
+            assert len(req.serialized_named_tensors) == 2
+            for local, (names, ref) in enumerate(req.serialized_named_tensors):
+                assert names == ["0.weight", "1.weight"]
+                assert ref().rank == tp0 + local + 10
+            return {"success": True}
+
+        return post
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.weight_sync.tensor_bucket", NS(FlattenedTensorBucket=Bucket))
+    monkeypatch.setattr(rollout, "get_named_tensor_buckets", together)
+    monkeypatch.setattr(rollout.MultiprocessingSerializer, "serialize", pack)
+    workers = list(adapters(rollout))
+    for rank, worker in enumerate(workers):
+        worker.config.custom = {"qwen4_flattened_ipc": True}
+        if rank % 2 == 0:
+            worker._engine.update_weights_from_tensor.side_effect = consumer(rank)
+
+    errors = run_update(workers)
+    if mismatch:
+        assert all(errors) and any("layout mismatch" in error for error in errors)
+        for worker in workers:
+            worker.server_actor.set_global_steps.remote.assert_not_called()
+    else:
+        assert errors == [None] * 4
+        for rank in (0, 2):
+            workers[rank]._engine.update_weights_from_tensor.assert_awaited_once()
+
+
 @pytest.mark.parametrize("pd", [False, True])
 def test_ipc_storage_and_rank_order(rollout, pd):
     workers = list(adapters(rollout))
+    # Even with packing enabled, avoid copying a single large tensor.
+    if pd:
+        for worker in workers:
+            worker.config.custom = {"qwen4_flattened_ipc": True}
     if not pd:
         for worker in workers:
             worker._pd_role = None
