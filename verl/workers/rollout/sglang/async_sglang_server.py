@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import secrets
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -293,7 +294,11 @@ class SGLangHttpServer:
         if bootstrap_ports is not None:
             if len(bootstrap_ports) != len(decode_peers) + 1:
                 raise ValueError("Expected a bootstrap port per PD actor")
-            self._pd_routes = PDRouteTable(bootstrap_ports, self.config.custom["qwen4_pd_switch_interval"])
+            self._pd_routes = PDRouteTable(
+                bootstrap_ports,
+                self.config.custom["qwen4_pd_switch_interval"],
+                pdt_mode=self.config.custom.get("qwen4_pdt_mode"),
+            )
 
     async def change_pd_role(self, old: str, new: str, step: int, prepare: bool):
         """Run on the original physical actor. Weight-update IPC continues to use the same actor name."""
@@ -568,6 +573,12 @@ class SGLangHttpServer:
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
 
+        trace_pdt = (self.config.custom or {}).get("qwen4_pdt_mode") and self.global_steps is not None
+        if trace_pdt:
+            start = time.perf_counter_ns()
+            if self._pd_routes is not None:
+                await self._pd_routes.enter_train()
+
         # When using LoRA as adapter (merge=False), only release kv_cache —
         # keep base weights in GPU so we only need to sync adapter deltas.
         # With lora.resync_base, the base is re-synced on every update, so release it too.
@@ -587,6 +598,14 @@ class SGLangHttpServer:
             # In standalone mode, resume kv_cache if free_cache_engine is enabled
             obj = ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
             await self.tokenizer_manager.release_memory_occupation(obj, None)
+        if trace_pdt:
+            elapsed = time.perf_counter_ns() - start
+            print(
+                f"UA_QWEN4_TRACE event=pdt_release version={self.global_steps} "
+                f"slot={self.base_gpu_id // self.config.tensor_model_parallel_size} "
+                f"role={self._disaggregation_role} elapsed_ns={elapsed}",
+                flush=True,
+            )
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -642,7 +661,8 @@ class SGLangHttpServer:
                 p, d, port, step, prompt_ids, sampling_params, request_id, image_data, video_data,
             )
             if os.getenv("UA_QWEN4_TRACE") == "1":
-                print(f"UA_QWEN4_TRACE event=pd_pair step={step} prefill_slot={p} decode_slot={d}", flush=True)
+                phase = f" phase={self._pd_routes.phase}" if self._pd_routes.pdt_mode else ""
+                print(f"UA_QWEN4_TRACE event=pd_pair step={step} prefill_slot={p} decode_slot={d}{phase}", flush=True)
             return result
 
     async def _generate_pd_pair(

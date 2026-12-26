@@ -93,3 +93,65 @@ async def test_no_switch_under_active_request():
                 pytest.fail("switched with a request in flight")
         assert switch.await_count == 2
     assert routes.active == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["cycle", "static"])
+async def test_same_version_drain_train_and_resume(mode):
+    table = PDRouteTable(range(8010, 8014), 1, pdt_mode=mode)
+    commits = []
+    trace = []
+
+    async def switch(slot, old, new, version, prepare):
+        assert table.active == 0
+        if not prepare:
+            commits.append((slot, old, new, version))
+
+    async def request(version):
+        async with table.pair(version, switch) as (p, d, port):
+            trace.append((version, table.phase, p, d))
+            await asyncio.sleep(0)
+            assert trace[-1][:2] == (version, table.phase)
+            assert port == 8010 + p
+
+    for v in range(2):
+        await asyncio.gather(*(request(v) for _ in range(32)))
+        for phase, count in enumerate([8, 16, 8]):
+            pairs = [(p, d) for version, w, p, d in trace if version == v and w == phase]
+            moving = mode == "cycle" and phase == 1
+            assert len(pairs) == count
+            assert set(pairs) == ({(0, 1), (0, 2), (3, 1), (3, 2)} if moving else {(0, 1), (0, 2), (0, 3)})
+        with pytest.raises(RuntimeError, match="handoff"):
+            await request(v + 1)
+        await table.enter_train()
+        with pytest.raises(RuntimeError, match="closed"):
+            await request(v)
+    expected = [(3, "decode", "prefill", v) for v in (0, 1)]
+    assert commits[::2] == (expected if mode == "cycle" else [])
+    assert commits[1::2] == ([(3, "prefill", "decode", v) for v in (0, 1)] if mode == "cycle" else [])
+
+
+@pytest.mark.asyncio
+async def test_pdt_does_not_switch_under_failed_request():
+    table = PDRouteTable(range(8010, 8014), 1, pdt_mode="cycle")
+    switch = AsyncMock()
+
+    async def request():
+        async with table.pair(0, switch):
+            pytest.fail("dispatched into an unverified phase")
+
+    with pytest.raises(ValueError):
+        async with table.pair(0, switch):
+            for _ in range(7):
+                async with table.pair(0, switch):
+                    pass
+            with pytest.raises(RuntimeError, match="incomplete"):
+                await table.enter_train()
+            pending = asyncio.create_task(request())
+            await asyncio.sleep(0)
+            assert not pending.done()
+            raise ValueError("generation failed")
+    with pytest.raises(RuntimeError, match="draining"):
+        await asyncio.wait_for(pending, timeout=1)
+    assert switch.await_count == 4
+    assert table.active == 0 and table.failed

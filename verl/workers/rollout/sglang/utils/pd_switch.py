@@ -15,13 +15,17 @@
 """Synchronous rollout routing with stable actor identities across SGLang role changes."""
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 
 
 class PDRouteTable:
     """Keep actor/IPC slots fixed. Publish the next roles only after every affected engine has switched."""
 
-    def __init__(self, ports, interval):
+    def __init__(self, ports, interval, *, pdt_mode=None):
+        # One synchronous, single-turn batch. The control uses the same drain points.
+        if pdt_mode is not None and (len(ports) != 4 or pdt_mode not in ("cycle", "static")):
+            raise ValueError("PDT requires four slots and cycle or static mode")
         if type(interval) is not int or interval < 1:
             raise ValueError("PD switch interval must be a positive integer")
         if len(ports) < 2 or len(set(ports)) != len(ports) or not all(0 < p < 65536 for p in ports):
@@ -34,6 +38,12 @@ class PDRouteTable:
         self.active = 0
         self.sequence = 0
         self._lock = asyncio.Lock()
+        self.pdt_mode = pdt_mode
+        self.phase = 0
+        self.issued = 0
+        self.training = False
+        self._drained = asyncio.Event()
+        self._drained.set()
 
     def _layout(self, step):
         base = ("prefill",) + ("decode",) * (len(self.ports) - 1)
@@ -43,12 +53,24 @@ class PDRouteTable:
             return ("decode", "prefill")
         return (*base[:-1], "prefill")
 
-    async def _advance(self, step, switch):
+    async def enter_train(self):
+        """Close admission before the local engines return their memory to the trainer."""
+        async with self._lock:
+            if not self.pdt_mode or self.step is None:  # initial sleep before loading the checkpoint
+                return
+            if self.failed or self.training or self.active or self.issued != 32 or self.phase != 2:
+                raise RuntimeError("Cannot enter Train with incomplete or outstanding PDT requests")
+            self.training = True
+
+    async def _advance(self, step, switch, phase=0):
         if type(step) is not int or step < 0 or (self.step is not None and step < self.step):
             raise RuntimeError(f"Invalid PD weight version {step}, previous={self.step}")
         if self.active:
             raise RuntimeError("Outstanding PD requests at a synchronous weight boundary")
         desired = self._layout(step)
+        if self.pdt_mode:
+            # An intra-step role change never advances the policy version.
+            desired = self._layout(self.interval if self.pdt_mode == "cycle" and phase == 1 else 0)
         # Check every peer's weight version, including engines that keep their role.
         # Once a commit RPC is in flight an exception may leave a partial change.
         # Never route to this replica again if we cannot establish its actual state.
@@ -62,14 +84,46 @@ class PDRouteTable:
             raise
         self.roles = desired
         self.step = step
+        self.phase = phase
         self.sequence = 0
+
+    async def _admit_pdt(self, step, switch):
+        if step is None or self.step != step:
+            expected = 0 if self.step is None else self.step + 1
+            if step != expected or (self.step is not None and not self.training):
+                raise RuntimeError("PDT requires a completed training handoff and the next weight version")
+            await self._advance(step, switch)
+            self.training = False
+            self.issued = 0
+        if self.training or self.issued >= 32:
+            raise RuntimeError("PDT admission closed for this weight version")
+        if self.issued in (8, 24):
+            # Hold the admission lock while old requests drain. Their finally
+            # blocks never acquire it. No later request can overtake the boundary.
+            start = time.perf_counter_ns()
+            await self._drained.wait()
+            if self.failed:
+                raise RuntimeError("PDT generation failed while draining")
+            drained = time.perf_counter_ns()
+            old = self.roles[-1]
+            await self._advance(step, switch, self.phase + 1)
+            elapsed = time.perf_counter_ns() - drained
+            print(
+                f"UA_QWEN4_TRACE event=pdt_switch version={step} phase={self.phase} slot=3 "
+                f"old={old} new={self.roles[-1]} drain_ns={drained - start} switch_ns={elapsed}",
+                flush=True,
+            )
+        self.issued += 1
+        self._drained.clear()
 
     @asynccontextmanager
     async def pair(self, step, switch):
         async with self._lock:
             if self.failed:
                 raise RuntimeError("PD role switch failed. Restart the replica before dispatch.")
-            if step is None or self.step != step:
+            if self.pdt_mode:
+                await self._admit_pdt(step, switch)
+            elif step is None or self.step != step:
                 await self._advance(step, switch)
             ps = [i for i, role in enumerate(self.roles) if role == "prefill"]
             ds = [i for i, role in enumerate(self.roles) if role == "decode"]
@@ -78,5 +132,11 @@ class PDRouteTable:
             self.active += 1
         try:
             yield p, d, self.ports[p]
+        except BaseException:
+            if self.pdt_mode:
+                self.failed = True
+            raise
         finally:
             self.active -= 1
+            if self.pdt_mode and self.active == 0:
+                self._drained.set()

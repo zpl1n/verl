@@ -19,6 +19,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from contextlib import contextmanager
 from typing import Generator
 
@@ -273,7 +274,18 @@ class ServerAdapter(BaseRollout):
         if self._engine is None:
             return
         if self._is_server_tp_leader() and self.config.free_cache_engine:
+            pdt = (getattr(self.config, "custom", None) or {}).get("qwen4_pdt_mode")
+            if pdt and tags == ["weights"]:
+                self._pdt_resume_start = time.perf_counter_ns()
             await self._engine.resume_memory_occupation(tags=tags)
+            if pdt and tags == ["kv_cache"]:
+                elapsed = time.perf_counter_ns() - self._pdt_resume_start
+                slot = 1 + self._pd_server_index if self._pd_role == "decode" else 0
+                print(
+                    f"UA_QWEN4_TRACE event=pdt_resume version={self._pdt_version} "
+                    f"slot={slot} role={self._pd_role} elapsed_ns={elapsed}",
+                    flush=True,
+                )
 
     async def release(self):
         """Release weights and kv cache in GPU memory.
@@ -512,6 +524,8 @@ class ServerAdapter(BaseRollout):
             with self._ipc_phase("set_global_steps"):
                 if leader:
                     await self.server_actor.set_global_steps.remote(global_steps)
+                    if (getattr(self.config, "custom", None) or {}).get("qwen4_pdt_mode"):
+                        self._pdt_version = global_steps
             if trace:
                 # Print only after every leader has acknowledged publication.
                 slot = ""
