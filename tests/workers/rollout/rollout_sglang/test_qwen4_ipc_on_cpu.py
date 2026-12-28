@@ -105,7 +105,12 @@ async def buckets(weights, size, **kwargs):
 def rollout(monkeypatch):
     dist = NS(gather_object=gather_object, all_reduce=all_reduce, ReduceOp=NS(MAX="max"))
     sgl = "verl.workers.rollout.sglang"
+    path = Path(__file__).resolve().parents[4] / "verl/workers/rollout/sglang/utils/pd_switch.py"
+    spec = importlib.util.spec_from_file_location("pd_switch_under_test", path)
+    switch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(switch)
     imports = {
+        f"{sgl}.utils.pd_switch": switch,
         "ray": NS(),
         "torch": NS(distributed=dist, tensor=lambda values, **kw: Flag(values), int32=int),
         "torch.distributed": dist,
@@ -116,7 +121,7 @@ def rollout(monkeypatch):
             _preprocess_tensor_for_update_weights=lambda t: Tensor(t.rank + 10),
             update_weights=AsyncMock(),
         ),
-        "sglang.srt.managers.io_struct": NS(UpdateWeightsFromTensorReqInput=NS),
+        "sglang.srt.managers.io_struct": NS(UpdateWeightsFromTensorReqInput=NS, RpcReqInput=NS),
         "sglang.srt.model_executor.model_runner_components.weight_updater": NS(LocalSerializedTensor=NS),
         "verl.utils.distributed.device": NS(get_device_id=lambda: 0, is_npu_available=True),
         "verl.utils.distributed.net_utils": NS(is_valid_ipv6_address=None),
@@ -453,3 +458,82 @@ def test_other_updates_still_use_sglang(rollout, other):
         worker.model_config.lora_rank = 2
     asyncio.run(worker.update_weights(iter([("weight", Tensor(0))])))
     rollout.sgl_update_weights.assert_awaited_once()
+
+
+def snapshot_actor(root, slot):
+    cfg = NS(
+        custom={
+            "qwen4_pdt_mode": "cycle",
+            "qwen4_pdt_snapshot_dir": str(root),
+            "qwen4_pdt_snapshot_step": 1,
+        },
+        tensor_model_parallel_size=2,
+        data_parallel_size=1,
+        pipeline_model_parallel_size=1,
+    )
+    return NS(
+        config=cfg,
+        replica_rank=0,
+        node_rank=0,
+        global_steps=1,
+        base_gpu_id=2 * slot,
+        tokenizer_manager=NS(collective_rpc=AsyncMock(return_value=NS(success=True))),
+    )
+
+
+@pytest.mark.asyncio
+async def test_snapshot_after_resume_only_on_selected_leaders(rollout, tmp_path, capsys):
+    switch = sys.modules["verl.workers.rollout.sglang.utils.pd_switch"]
+    for rank, worker in enumerate(adapters(rollout)):
+        slot = rank // 2
+        actor = snapshot_actor(tmp_path, slot)
+        worker.config = actor.config
+        worker.config.free_cache_engine = True
+
+        async def export(step, physical_slot, worker=worker, actor=actor):
+            worker._engine.resume_memory_occupation.assert_awaited_with(tags=["kv_cache"])
+            await switch.export_pdt_snapshot(actor, step, physical_slot)
+
+        rpc = AsyncMock(side_effect=export)
+        worker.server_actor.export_pdt_snapshot = NS(remote=rpc)
+        if worker._engine:
+            worker._engine.resume_memory_occupation = AsyncMock()
+        for version in (0, 1, 2):
+            worker._pdt_version = version
+            await worker.resume(["weights"])
+            await worker.resume(["kv_cache"])
+        if rank % 2:
+            rpc.assert_not_awaited()
+            continue
+        rpc.assert_awaited_once_with(1, slot)
+        request = actor.tokenizer_manager.collective_rpc.await_args.args[0]
+        assert request.method == "qwen4_tp_snapshot"
+        directory = tmp_path / ("tp2_a", "tp2_b")[slot]
+        assert directory.is_dir()
+        assert request.parameters == {"action": "export", "path": str(directory), "version": "1"}
+        with pytest.raises(FileExistsError):
+            await switch.export_pdt_snapshot(actor, 1, slot)
+    lines = [line for line in capsys.readouterr().out.splitlines() if "event=pdt_snapshot" in line]
+    assert len(lines) == 2
+    for slot, line in enumerate(lines):
+        assert f"version=1 slot={slot} elapsed_ns=" in line
+
+
+@pytest.mark.asyncio
+async def test_snapshot_opt_in_and_failures(rollout, tmp_path):
+    switch = sys.modules["verl.workers.rollout.sglang.utils.pd_switch"]
+    assert rollout.pdt_snapshot_step({}) is None
+    actor = snapshot_actor(tmp_path, 0)
+    for step, path in [(True, str(tmp_path)), (0, str(tmp_path)), (1, "relative"), (1, None)]:
+        with pytest.raises(ValueError):
+            rollout.pdt_snapshot_step({"qwen4_pdt_snapshot_step": step, "qwen4_pdt_snapshot_dir": path})
+    with pytest.raises(ValueError, match="physical slot"):
+        await switch.export_pdt_snapshot(actor, 1, 1)
+    actor.global_steps = 0
+    with pytest.raises(RuntimeError, match="version mismatch"):
+        await switch.export_pdt_snapshot(actor, 1, 0)
+    actor.tokenizer_manager.collective_rpc.assert_not_awaited()
+    actor.global_steps = 1
+    actor.tokenizer_manager.collective_rpc.return_value = NS(success=False, message="offloaded")
+    with pytest.raises(RuntimeError, match="offloaded"):
+        await switch.export_pdt_snapshot(actor, 1, 0)

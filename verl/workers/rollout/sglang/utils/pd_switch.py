@@ -17,6 +17,7 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 
 class PDRouteTable:
@@ -140,3 +141,55 @@ class PDRouteTable:
             self.active -= 1
             if self.pdt_mode and self.active == 0:
                 self._drained.set()
+
+
+def pdt_snapshot_step(custom):
+    """An omitted snapshot is a no-op. Reject half-configured or ambiguous exports."""
+    if "qwen4_pdt_snapshot_step" not in custom and "qwen4_pdt_snapshot_dir" not in custom:
+        return None
+    step = custom.get("qwen4_pdt_snapshot_step")
+    root = custom.get("qwen4_pdt_snapshot_dir")
+    if type(step) is not int or step < 1 or not isinstance(root, str) or not Path(root).is_absolute():
+        raise ValueError("PDT snapshots require a positive integer step and an absolute directory")
+    return step
+
+
+async def export_pdt_snapshot(server, step: int, slot: int):
+    """Export the two physical TP2 groups after the synchronous update has committed."""
+    from sglang.srt.managers.io_struct import RpcReqInput
+
+    config = server.config
+    custom = config.custom or {}
+    if (
+        custom.get("qwen4_pdt_mode") not in ("cycle", "static")
+        or config.tensor_model_parallel_size != 2
+        or config.data_parallel_size != 1
+        or config.pipeline_model_parallel_size != 1
+        or server.replica_rank != 0
+        or server.node_rank != 0
+        or type(slot) is not int
+        or slot not in (0, 1)
+        or server.base_gpu_id != 2 * slot
+    ):
+        raise ValueError("Expected PDT TP2 physical slot 0 or 1")
+    if type(step) is not int or step != pdt_snapshot_step(custom) or step != server.global_steps:
+        raise RuntimeError(f"PDT snapshot version mismatch for slot {slot}")
+    root = Path(custom["qwen4_pdt_snapshot_dir"])
+    if not root.is_dir():
+        raise ValueError("PDT snapshot directory does not exist")
+    destination = root / ("tp2_a", "tp2_b")[slot]
+    destination.mkdir(mode=0o700)
+    request = RpcReqInput(
+        method="qwen4_tp_snapshot",
+        parameters={"action": "export", "path": str(destination), "version": str(server.global_steps)},
+    )
+    start = time.perf_counter_ns()
+    result = await server.tokenizer_manager.collective_rpc(request)
+    if not result.success:
+        raise RuntimeError(f"PDT snapshot failed on slot {slot}: {result.message}")
+    if server.global_steps != step:
+        raise RuntimeError(f"PDT version changed during snapshot on slot {slot}")
+    print(
+        f"UA_QWEN4_TRACE event=pdt_snapshot version={step} slot={slot} elapsed_ns={time.perf_counter_ns() - start}",
+        flush=True,
+    )

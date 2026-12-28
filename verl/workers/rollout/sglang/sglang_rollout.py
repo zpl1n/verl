@@ -36,6 +36,7 @@ from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
 from verl.workers.rollout.sglang.patch.quant_refit_patch import LOADER_FQN
+from verl.workers.rollout.sglang.utils.pd_switch import pdt_snapshot_step
 from verl.workers.rollout.sglang.utils.quant_utils import (
     resolve_sglang_quantization_config,
     uses_sglang_refit_loader,
@@ -286,6 +287,12 @@ class ServerAdapter(BaseRollout):
                     f"slot={slot} role={self._pd_role} elapsed_ns={elapsed}",
                     flush=True,
                 )
+
+                # Physical actor identities stay stable while the active P/D roles move.
+                # Both the weight and KV releases must have been undone before exporting.
+                target = pdt_snapshot_step(self.config.custom)
+                if slot in (0, 1) and target is not None and target == self._pdt_version:
+                    await self.server_actor.export_pdt_snapshot.remote(self._pdt_version, slot)
 
     async def release(self):
         """Release weights and kv cache in GPU memory.

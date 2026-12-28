@@ -59,7 +59,7 @@ from verl.utils.profiler import (
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.sglang.utils.pd_routes import join_pd_outputs
-from verl.workers.rollout.sglang.utils.pd_switch import PDRouteTable
+from verl.workers.rollout.sglang.utils.pd_switch import PDRouteTable, export_pdt_snapshot
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -1056,6 +1056,9 @@ class SGLangHttpServer:
     async def set_global_steps(self, global_steps: int):
         """Set the global steps of the model weights."""
         self.global_steps = global_steps
+
+    async def export_pdt_snapshot(self, step: int, slot: int):
+        await export_pdt_snapshot(self, step, slot)
 
     async def abort_all_requests(self):
         if self.node_rank != 0:
