@@ -59,7 +59,7 @@ from verl.utils.profiler import (
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.sglang.utils.pd_routes import join_pd_outputs
-from verl.workers.rollout.sglang.utils.pd_switch import PDRouteTable, export_pdt_snapshot
+from verl.workers.rollout.sglang.utils.pd_switch import PDRouteTable, configure_pd_hccl, export_pdt_snapshot
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -343,6 +343,8 @@ class SGLangHttpServer:
 
     async def launch_server(self, master_address: str = None, master_port: int = None):
         is_npu = get_platform().device_name == "npu"
+        if is_npu and self._disaggregation_role in ("prefill", "decode"):
+            configure_pd_hccl(self.config.custom, os.environ)
         if self._disaggregation_role != "null" and not is_npu:
             self._prepend_cu12_lib_to_ld_library_path()
 

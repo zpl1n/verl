@@ -26,6 +26,32 @@ spec.loader.exec_module(module)
 PDRouteTable = module.PDRouteTable
 
 
+@pytest.mark.parametrize(
+    "custom",
+    [
+        None,
+        {},
+        {"qwen4_npu_pd": True},
+        {"qwen4_rollout_hccl_default": True},
+        {"qwen4_npu_pd": True, "qwen4_rollout_hccl_default": "False"},
+    ],
+)
+def test_keep_inherited_hccl(custom):
+    env = {"HCCL_OP_EXPANSION_MODE": "AIV"}
+    module.configure_pd_hccl(custom, env)
+    assert env == {"HCCL_OP_EXPANSION_MODE": "AIV"}
+
+
+def test_pd_hccl_default_only_clears_actor_override():
+    trainer = {"HCCL_OP_EXPANSION_MODE": "AIV", "HCCL_NPU_SOCKET_PORT_RANGE": "auto"}
+    actor = trainer.copy()
+    custom = {"qwen4_npu_pd": True, "qwen4_rollout_hccl_default": True}
+    for _ in range(2):
+        module.configure_pd_hccl(custom, actor)
+        assert actor == {"HCCL_NPU_SOCKET_PORT_RANGE": "auto"}
+    assert trainer["HCCL_OP_EXPANSION_MODE"] == "AIV"
+
+
 @pytest.mark.parametrize("ports,interval", [([1], 1), ([1, 1], 1), ([1, 65536], 1), ([1, 2], 0)])
 def test_invalid_layout(ports, interval):
     with pytest.raises(ValueError):

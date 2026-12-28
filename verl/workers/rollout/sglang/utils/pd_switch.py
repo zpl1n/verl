@@ -20,6 +20,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 
+def configure_pd_hccl(custom, env):
+    """Only the dedicated PD server actor and its future TP children should inherit this change."""
+    if custom and custom.get("qwen4_npu_pd") is True and custom.get("qwen4_rollout_hccl_default") is True:
+        # The trainer may set AIV globally. Omitting the key in Ray's runtime_env
+        # still inherits it, so remove it in the actor before spawning TP workers.
+        env.pop("HCCL_OP_EXPANSION_MODE", None)
+
+
 class PDRouteTable:
     """Keep actor/IPC slots fixed. Publish the next roles only after every affected engine has switched."""
 
