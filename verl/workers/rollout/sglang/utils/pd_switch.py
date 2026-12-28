@@ -75,11 +75,14 @@ class PDRouteTable:
         # Check every peer's weight version, including engines that keep their role.
         # Once a commit RPC is in flight an exception may leave a partial change.
         # Never route to this replica again if we cannot establish its actual state.
+        prepare_end_ns = None
         try:
             for prepare in (True, False):
                 for slot, (old, new) in enumerate(zip(self.roles, desired, strict=True)):
                     if prepare or old != new:
                         await switch(slot, old, new, step, prepare)
+                if prepare and self.pdt_mode and phase:
+                    prepare_end_ns = time.perf_counter_ns()
         except BaseException:
             self.failed = True
             raise
@@ -87,6 +90,7 @@ class PDRouteTable:
         self.step = step
         self.phase = phase
         self.sequence = 0
+        return prepare_end_ns
 
     async def _admit_pdt(self, step, switch):
         if step is None or self.step != step:
@@ -107,11 +111,12 @@ class PDRouteTable:
                 raise RuntimeError("PDT generation failed while draining")
             drained = time.perf_counter_ns()
             old = self.roles[-1]
-            await self._advance(step, switch, self.phase + 1)
+            prepare_end_ns = await self._advance(step, switch, self.phase + 1)
             elapsed = time.perf_counter_ns() - drained
             print(
                 f"UA_QWEN4_TRACE event=pdt_switch version={step} phase={self.phase} slot=3 "
-                f"old={old} new={self.roles[-1]} drain_ns={drained - start} switch_ns={elapsed}",
+                f"old={old} new={self.roles[-1]} drain_ns={drained - start} switch_ns={elapsed} "
+                f"start_ns={drained} prepare_end_ns={prepare_end_ns}",
                 flush=True,
             )
         self.issued += 1

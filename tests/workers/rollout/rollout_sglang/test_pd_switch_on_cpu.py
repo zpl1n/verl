@@ -14,6 +14,7 @@
 import asyncio
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -129,6 +130,29 @@ async def test_same_version_drain_train_and_resume(mode):
     expected = [(3, "decode", "prefill", v) for v in (0, 1)]
     assert commits[::2] == (expected if mode == "cycle" else [])
     assert commits[1::2] == ([(3, "prefill", "decode", v) for v in (0, 1)] if mode == "cycle" else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["cycle", "static"])
+async def test_pdt_switch_trace_boundaries(mode, monkeypatch, capsys):
+    table = PDRouteTable(range(8010, 8014), 1, pdt_mode=mode)
+    now = 100
+    monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter_ns=lambda: now))
+
+    async def switch(slot, old, new, version, prepare):
+        nonlocal now
+        now += 5 if prepare else 19
+
+    for _ in range(9):
+        async with table.pair(0, switch):
+            pass
+
+    # Four initial checks, then four prepares and (cycle only) one commit.
+    role, elapsed = ("prefill", 39) if mode == "cycle" else ("decode", 20)
+    assert capsys.readouterr().out.strip() == (
+        "UA_QWEN4_TRACE event=pdt_switch version=0 phase=1 slot=3 "
+        f"old=decode new={role} drain_ns=0 switch_ns={elapsed} start_ns=120 prepare_end_ns=140"
+    )
 
 
 @pytest.mark.asyncio
