@@ -694,6 +694,8 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         method: str = "POST",
         timeout: float = DEFAULT_TIMEOUT,
         only_master: bool = True,
+        *,
+        max_attempts: int | None = None,
     ) -> dict[str, Any]:
         """Make an async HTTP request with retry logic and consistent error handling.
 
@@ -722,7 +724,9 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         headers = self._auth_headers(endpoint)
         req_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
 
-        for attempt in range(self.max_attempts):
+        attempts = self.max_attempts if max_attempts is None else max_attempts
+        last_error = None
+        for attempt in range(attempts):
             try:
                 async with self._get_session() as session:
                     if method.upper() == "GET":
@@ -740,22 +744,25 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                                 response.raise_for_status()
                             return await _read_async_response(response)
 
-            except asyncio.TimeoutError:
-                logger.warning(f"Async request to {endpoint} timed out (attempt {attempt + 1})")
-            except aiohttp.ClientConnectorError:
+            except asyncio.TimeoutError as exc:
+                last_error = exc
+                logger.warning(f"Async request to {endpoint} timed out after {timeout}s (attempt {attempt + 1})")
+            except aiohttp.ClientConnectorError as exc:
+                last_error = exc
                 logger.warning(f"Connection error for {endpoint} (attempt {attempt + 1})")
             except aiohttp.ClientResponseError as e:
                 logger.error(f"HTTP error for {endpoint}: {e}")
                 raise
             except Exception as e:
                 logger.error(f"Unexpected error for {endpoint}: {e}")
-                if attempt == self.max_attempts - 1:
+                if attempt == attempts - 1:
                     raise
 
-            if attempt < self.max_attempts - 1:
+            if attempt < attempts - 1:
                 await asyncio.sleep(self.retry_delay * (2**attempt))
 
-        raise RuntimeError(f"Failed to complete async request to {endpoint} after {self.max_attempts} attempts")
+        unit = "attempt" if attempts == 1 else "attempts"
+        raise RuntimeError(f"Failed to complete async request to {endpoint} after {attempts} {unit}") from last_error
 
     async def release_memory_occupation(self, tags: Optional[list[str]] = None) -> dict[str, Any]:
         """Release GPU memory occupation temporarily (async version).
@@ -788,8 +795,12 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         """Open a weight-update session asynchronously; ``update_weights_from_*`` must run inside one."""
         return await self._make_async_request("begin_weight_update", {"selector": selector})
 
-    async def end_weight_update(self) -> dict[str, Any]:
-        """Close the weight-update session asynchronously and finalize quantized weights."""
+    async def end_weight_update(self, *, single_attempt_timeout: float | None = None) -> dict[str, Any]:
+        """Close the session, optionally with a single deadline and no replay of the POST."""
+        if single_attempt_timeout is not None:
+            return await self._make_async_request(
+                "end_weight_update", {}, timeout=single_attempt_timeout, max_attempts=1
+            )
         return await self._make_async_request("end_weight_update", {})
 
     async def update_weights_from_tensor(

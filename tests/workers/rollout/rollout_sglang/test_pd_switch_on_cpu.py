@@ -26,6 +26,25 @@ spec.loader.exec_module(module)
 PDRouteTable = module.PDRouteTable
 
 
+def test_only_moving_slot_inherits_mooncake_reuse():
+    custom = dict(qwen4_npu_pd=True, qwen4_pdt_mode="cycle", qwen4_pd_switch_interval=1)
+    key = "SGLANG_PD_MOONCAKE_REUSE"
+    unchanged = {}
+    module.configure_pdt_reuse(custom, unchanged, role="decode", device_offset=6, tp=2)
+    assert unchanged == {}
+    custom["qwen4_pdt_reuse_mooncake"] = True
+    for offset in (0, 2, 4, 6):
+        actor = {key: "1"}
+        role = "decode" if offset else "prefill"
+        module.configure_pdt_reuse(custom, actor, role=role, device_offset=offset, tp=2)
+        assert actor == {key: "1" if offset == 6 else "0"}
+    for opts in (dict(qwen4_pdt_mode="static"), dict(qwen4_npu_pd=False), dict(qwen4_pd_switch_interval=0)):
+        with pytest.raises(ValueError, match="TP2 cycle"):
+            module.configure_pdt_reuse({**custom, **opts}, {}, role="decode", device_offset=6, tp=2)
+    with pytest.raises(ValueError, match="TP2 cycle"):
+        module.configure_pdt_reuse(custom, {}, role="decode", device_offset=4, tp=4)
+
+
 @pytest.mark.parametrize(
     "custom",
     [

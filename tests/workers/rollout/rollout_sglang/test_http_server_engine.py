@@ -875,6 +875,27 @@ class TestAsyncHttpServerEngineAdapter:
             assert await adapter.end_weight_update() == {"success": True, "message": "Success"}
             mock_request.assert_called_with("end_weight_update", {})
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "options,expected_timeout,expected_attempts", [({}, 60.0, 2), ({"single_attempt_timeout": 300.0}, 300.0, 1)]
+    )
+    async def test_end_weight_update_deadline(self, basic_adapter_kwargs, options, expected_timeout, expected_attempts):
+        adapter = AsyncHttpServerAdapter(
+            launch_server=False, timeout=10.0, max_attempts=2, retry_delay=0.0, **basic_adapter_kwargs
+        )
+        session = Mock()
+        timeout = asyncio.TimeoutError("finalization pending")
+        session.post.side_effect = timeout
+        context = AsyncMock()
+        context.__aenter__.return_value = session
+        with patch.object(adapter, "_get_session", return_value=context):
+            with pytest.raises(RuntimeError, match="end_weight_update") as exc:
+                await adapter.end_weight_update(**options)
+        assert exc.value.__cause__ is timeout
+        assert session.post.call_count == expected_attempts
+        session.post.assert_called_with("http://localhost:8000/end_weight_update", json={}, timeout=expected_timeout)
+        assert (adapter.timeout, adapter.max_attempts) == (10.0, 2)
+
 
 class TestErrorRecovery:
     """Test error recovery mechanisms."""

@@ -455,6 +455,7 @@ class ServerAdapter(BaseRollout):
         bucket_bytes = int(self.config.checkpoint_engine.update_weights_bucket_megabytes) << 20
         trace = leader and global_steps is not None and os.getenv("UA_QWEN4_TRACE") == "1"
         bucket_count = leader_bytes = 0
+        custom = getattr(self.config, "custom", None) or {}
         opened = False
         try:
             with self._ipc_phase("begin_weight_update"):
@@ -464,7 +465,6 @@ class ServerAdapter(BaseRollout):
                     opened = True
 
             batches = get_named_tensor_buckets(weights, bucket_bytes)
-            custom = getattr(self.config, "custom", None) or {}
             flatten = custom.get("qwen4_flattened_ipc", False)
             host_ipc = custom.get("qwen4_host_ipc", False)
             applied = False
@@ -522,7 +522,13 @@ class ServerAdapter(BaseRollout):
         finally:
             with self._ipc_phase("end_weight_update"):
                 if opened:
-                    _check_ipc_response("end_weight_update", await self._engine.end_weight_update())
+                    # The server closes its session before the final TP checks. A timed-out POST
+                    # may already have committed, so allow one longer wait without replaying it.
+                    if custom.get("qwen4_npu_pd") is True and custom.get("qwen4_pdt_mode") == "cycle":
+                        result = await self._engine.end_weight_update(single_attempt_timeout=300.0)
+                    else:
+                        result = await self._engine.end_weight_update()
+                    _check_ipc_response("end_weight_update", result)
 
         with self._ipc_phase("flush_cache"):
             if leader:

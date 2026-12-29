@@ -407,6 +407,38 @@ def test_failed_decode_blocks_publication_on_both_servers(rollout, stage, caplog
         workers[0]._engine.update_weights_from_tensor.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "custom, expected",
+    [
+        ({"qwen4_npu_pd": True, "qwen4_pdt_mode": "cycle"}, {"single_attempt_timeout": 300.0}),
+        ({"qwen4_npu_pd": True, "qwen4_pdt_mode": "static"}, {}),
+        ({"qwen4_npu_pd": True}, {}),
+        ({"qwen4_pdt_mode": "cycle"}, {}),
+        ({"qwen4_npu_pd": "False", "qwen4_pdt_mode": "cycle"}, {}),
+    ],
+)
+def test_single_attempt_finalization_only_for_npu_pd_cycle(rollout, custom, expected):
+    workers = list(adapters(rollout))
+    for worker in workers:
+        worker.config.custom = custom
+    assert run_update(workers) == [None] * 4
+    for leader in workers[::2]:
+        leader._engine.end_weight_update.assert_awaited_once_with(**expected)
+        leader.server_actor.set_global_steps.remote.assert_awaited_once_with(8)
+
+
+def test_failed_cycle_finalization_blocks_every_leader(rollout):
+    workers = list(adapters(rollout))
+    for worker in workers:
+        worker.config.custom = {"qwen4_npu_pd": True, "qwen4_pdt_mode": "cycle"}
+    workers[0]._engine.end_weight_update.side_effect = RuntimeError("end_weight_update timed out")
+    assert all("end_weight_update" in error for error in run_update(workers))
+    for leader in workers[::2]:
+        leader._engine.end_weight_update.assert_awaited_once_with(single_attempt_timeout=300.0)
+        leader._engine.flush_cache.assert_not_awaited()
+        leader.server_actor.set_global_steps.remote.assert_not_awaited()
+
+
 def test_empty_weights_do_not_publish(rollout):
     workers = list(adapters(rollout))
     assert all("empty" in error for error in run_update(workers, count=0))

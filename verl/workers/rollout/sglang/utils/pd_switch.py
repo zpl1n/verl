@@ -28,6 +28,24 @@ def configure_pd_hccl(custom, env):
         env.pop("HCCL_OP_EXPANSION_MODE", None)
 
 
+def configure_pdt_reuse(custom, env, *, role, device_offset, tp):
+    """Set the SGLang flag only in the Ray actor for the moving TP2 slot."""
+    if not custom or custom.get("qwen4_pdt_reuse_mooncake") is not True:
+        return
+    if (
+        custom.get("qwen4_npu_pd") is not True
+        or custom.get("qwen4_pdt_mode") != "cycle"
+        or not custom.get("qwen4_pd_switch_interval")
+        or tp != 2
+        or device_offset not in (0, 2, 4, 6)
+        or role != ("prefill" if device_offset == 0 else "decode")
+    ):
+        raise ValueError("Mooncake registration reuse requires the Qwen4 NPU 1P3D TP2 cycle")
+    # PDRouteTable only moves the last decode slot. Explicit zeroes also
+    # guard the fixed actors against an inherited environment override.
+    env["SGLANG_PD_MOONCAKE_REUSE"] = "1" if device_offset == 6 else "0"
+
+
 class PDRouteTable:
     """Keep actor/IPC slots fixed. Publish the next roles only after every affected engine has switched."""
 

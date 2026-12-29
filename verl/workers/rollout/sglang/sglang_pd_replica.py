@@ -477,6 +477,9 @@ class SGLangPDReplica(SGLangReplica):
                 **npu_env,
                 visible_devices_keyword: cuda_visible_devices,
             }
+            from verl.workers.rollout.sglang.utils.pd_switch import configure_pdt_reuse
+
+            configure_pdt_reuse(self.config.custom, env, role=role, device_offset=device_offset, tp=tp)
             pd = self.config.disaggregation
             utilization = getattr(pd, f"{role}_gpu_memory_utilization")
             engine_kwargs = dict(self.config.engine_kwargs)
