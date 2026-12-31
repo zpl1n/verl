@@ -477,7 +477,7 @@ class SGLangPDReplica(SGLangReplica):
                 **npu_env,
                 visible_devices_keyword: cuda_visible_devices,
             }
-            from verl.workers.rollout.sglang.utils.pd_switch import configure_pdt_reuse
+            from verl.workers.rollout.sglang.utils.pd_switch import configure_pd_decode_graph, configure_pdt_reuse
 
             configure_pdt_reuse(self.config.custom, env, role=role, device_offset=device_offset, tp=tp)
             pd = self.config.disaggregation
@@ -489,9 +489,14 @@ class SGLangPDReplica(SGLangReplica):
                 "device": "npu",
                 "attention_backend": "ascend",
             }
-            if (self.config.custom or {}).get("qwen4_pd_switch_interval", 0):
-                engine_kwargs["sglang"].update(
-                    enable_pd_role_switch=True, disable_prefill_cuda_graph=True, disable_decode_cuda_graph=True
+            custom = self.config.custom or {}
+            if custom.get("qwen4_pd_switch_interval", 0):
+                engine_kwargs["sglang"]["enable_pd_role_switch"] = True
+                if not custom.get("qwen4_pd_decode_graph", False):
+                    engine_kwargs["sglang"].update(disable_prefill_cuda_graph=True, disable_decode_cuda_graph=True)
+            if custom.get("qwen4_pd_decode_graph", False):
+                configure_pd_decode_graph(
+                    custom, env, engine_kwargs["sglang"], enforce_eager=self.config.enforce_eager, tp=tp
                 )
             pool_config = _dc_replace(
                 self.config,

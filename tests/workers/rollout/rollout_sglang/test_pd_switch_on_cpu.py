@@ -26,6 +26,26 @@ spec.loader.exec_module(module)
 PDRouteTable = module.PDRouteTable
 
 
+def test_decode_graph_requires_compatible_cycle():
+    env, options = {}, {}
+    custom = dict(qwen4_npu_pd=True, qwen4_pdt_mode="cycle", qwen4_pd_switch_interval=1)
+    module.configure_pd_decode_graph(custom, env, options, enforce_eager=True, tp=2)
+    assert env == options == {}
+    custom["qwen4_pd_decode_graph"] = True
+    for tp, eager in [(4, False), (2, True)]:
+        with pytest.raises(ValueError, match="switchable TP2"):
+            module.configure_pd_decode_graph(custom, env, options, enforce_eager=eager, tp=tp)
+    for bad in ({"disable_cuda_graph": True}, {"cuda_graph_backend_decode": "disabled"}):
+        with pytest.raises(ValueError, match="Conflicting"):
+            module.configure_pd_decode_graph(custom, env, bad, enforce_eager=False, tp=2)
+    assert env == options == {}
+    module.configure_pd_decode_graph(custom, env, options, enforce_eager=False, tp=2)
+    assert env["SGLANG_NPU_QSA_BATCH_INVARIANT"] == "1"
+    assert options["cuda_graph_backend_decode"] == "full"
+    assert options["disable_prefill_cuda_graph"] and not options["disable_decode_cuda_graph"]
+    assert options["prefill_max_requests"] == 1
+
+
 def test_only_moving_slot_inherits_mooncake_reuse():
     custom = dict(qwen4_npu_pd=True, qwen4_pdt_mode="cycle", qwen4_pd_switch_interval=1)
     key = "SGLANG_PD_MOONCAKE_REUSE"

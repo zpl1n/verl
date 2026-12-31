@@ -28,6 +28,35 @@ def configure_pd_hccl(custom, env):
         env.pop("HCCL_OP_EXPANSION_MODE", None)
 
 
+def configure_pd_decode_graph(custom, env, options, *, enforce_eager, tp):
+    """Opt in on both initial roles. Prefill otherwise disables decode capture at startup."""
+    if not custom or not custom.get("qwen4_pd_decode_graph", False):
+        return
+    if (
+        custom["qwen4_pd_decode_graph"] is not True
+        or custom.get("qwen4_npu_pd") is not True
+        or custom.get("qwen4_pdt_mode") != "cycle"
+        or not custom.get("qwen4_pd_switch_interval")
+        or tp != 2
+        or enforce_eager
+    ):
+        raise ValueError("Qwen4 PD Decode Graph requires a switchable TP2 NPU cycle with enforce_eager=False")
+    graph = {
+        "disable_prefill_cuda_graph": True,
+        "disable_decode_cuda_graph": False,
+        "cuda_graph_backend_decode": "full",
+        "cuda_graph_max_bs_decode": 8,
+        "prefill_max_requests": 1,
+    }
+    for key, value in options.items():
+        if key in graph and value == graph[key]:
+            continue
+        if "cuda_graph" in key or key == "prefill_max_requests":
+            raise ValueError(f"Conflicting Qwen4 Decode Graph override: {key}")
+    env["SGLANG_NPU_QSA_BATCH_INVARIANT"] = "1"
+    options.update(graph)
+
+
 def configure_pdt_reuse(custom, env, *, role, device_offset, tp):
     """Set the SGLang flag only in the Ray actor for the moving TP2 slot."""
     if not custom or custom.get("qwen4_pdt_reuse_mooncake") is not True:
