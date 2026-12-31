@@ -522,6 +522,15 @@ class SGLangHttpServer:
             return
 
         self.scheduler_info = scheduler_init_result.scheduler_infos[0]
+        if (
+            is_npu
+            and self._disaggregation_role in ("prefill", "decode")
+            and self.config.tensor_model_parallel_size == 2
+            and (self.config.custom or {}).get("qwen4_npu_pd") is True
+            and self.config.custom.get("qwen4_pdt_mode") == "cycle"
+        ):
+            # all_child_pids also includes the detokenizer. Join only our TP schedulers.
+            self._scheduler_procs = tuple(getattr(scheduler_init_result, "scheduler_procs", None) or ())
         self.tokenizer_manager._subprocess_watchdog = subprocess_watchdog
         set_global_state(
             _GlobalState(
@@ -1054,6 +1063,62 @@ class SGLangHttpServer:
             stop_reason=finish_reason,
             extra_fields=extra_fields,
         )
+
+    async def shutdown_pd_group(self, version: int) -> list[list[int]]:
+        """Close the existing four servers only after the last PDT batch has drained."""
+        routes = self._pd_routes
+        if (
+            routes is None
+            or routes.failed
+            or routes.active
+            or not routes.training
+            or routes.step != version - 1
+            or len(self._pd_decode_peers) != 3
+        ):
+            raise RuntimeError("PDT shutdown requires a completed training handoff")
+        results = await asyncio.gather(
+            self.shutdown_pd(0, version),
+            *(peer.shutdown_pd.remote(slot, version) for slot, peer in enumerate(self._pd_decode_peers, 1)),
+            return_exceptions=True,
+        )
+        for slot, result in enumerate(results):
+            if isinstance(result, BaseException):
+                raise RuntimeError(f"PDT shutdown failed on slot {slot}: {result}") from result
+        return results
+
+    async def shutdown_pd(self, slot: int, version: int) -> list[int]:
+        """Ask our own TP schedulers to exit in userspace, retaining the Ray actor for its reply."""
+        from sglang.srt.managers.io_struct import ShutdownReq
+
+        custom = self.config.custom or {}
+        manager = self.tokenizer_manager
+        procs = getattr(self, "_scheduler_procs", ())
+        if not (
+            custom.get("qwen4_npu_pd") is True
+            and custom.get("qwen4_pdt_mode") == "cycle"
+            and self.config.tensor_model_parallel_size == 2
+            and self.base_gpu_id == 2 * slot
+            and self.global_steps == version
+            and self._generation_allowed.is_set()
+            and manager.is_ready()
+            and not manager.rid_to_state
+            and len(procs) == 2
+            and all(proc.is_alive() for proc in procs)
+        ):
+            raise RuntimeError(f"PDT slot {slot} is not idle and ready at version {version}")
+
+        self._generation_allowed.clear()
+        # Block HTTP health probes without arming SGLang's process-wide SIGTERM handler.
+        manager.server_status = ServerStatus.Starting
+        manager._subprocess_watchdog.stop()
+        await asyncio.wait_for(manager._async_dispatch_to_scheduler(ShutdownReq()), timeout=5)
+        await asyncio.gather(*(asyncio.to_thread(proc.join, 30) for proc in procs))
+        codes = [proc.exitcode for proc in procs]
+        if None in codes:
+            raise RuntimeError(f"PDT scheduler exit timed out on slot {slot}: {codes}")
+        if any(codes):
+            raise RuntimeError(f"PDT scheduler exited abnormally on slot {slot}: {codes}")
+        return codes
 
     async def set_global_steps(self, global_steps: int):
         """Set the global steps of the model weights."""

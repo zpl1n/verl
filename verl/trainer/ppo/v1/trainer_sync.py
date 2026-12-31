@@ -16,6 +16,8 @@ import os
 from contextlib import nullcontext
 from functools import partial
 
+import ray
+
 from verl.trainer.ppo.v1.pdt_audit import BatchAudit, handoff
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
 from verl.utils.profiler import marked_timer
@@ -60,6 +62,35 @@ class PPOTrainerSync(PPOTrainer):
                 raise RuntimeError("No completed PDT actor dispatch for this step")
             with handoff("to_rollout", self.global_steps) if self._pdt_audit else nullcontext():
                 self.checkpoint_manager.update_weights(self.global_steps)
+
+    def on_train_end(self):
+        """Drain this run's four PDT engines after the final synchronous publication."""
+        if self._pdt_audit is None:
+            return
+        rollout = self.config.actor_rollout_ref.rollout
+        custom = rollout.custom or {}
+        if not (
+            custom.get("qwen4_npu_pd") is True
+            and custom.get("qwen4_pdt_mode") == "cycle"
+            and rollout.name == "sglang"
+            and rollout.tensor_model_parallel_size == 2
+        ):
+            return
+
+        # Only the prefill ingress is registered. It already owns the three decode handles.
+        registry = ray.get(self.llm_server_manager.get_server_registry.remote(), timeout=30)
+        if len(registry) != 1:
+            raise RuntimeError(f"Expected one PDT ingress at shutdown, got {len(registry)}")
+        ingress = next(iter(registry.values()))
+        version = self.global_steps - 1  # fit increments the step before on_train_end
+        receipts = ray.get(ingress.shutdown_pd_group.remote(version), timeout=60)
+        if receipts != [[0, 0]] * 4:
+            raise RuntimeError(f"Incomplete PDT scheduler shutdown: {receipts}")
+        for slot, codes in enumerate(receipts):
+            print(
+                f"UA_QWEN4_TRACE event=pd_shutdown version={version} slot={slot} exitcodes={codes[0]},{codes[1]}",
+                flush=True,
+            )
 
     def on_sample_end(self):
         # sleep all replicas to discard weights and kv cache

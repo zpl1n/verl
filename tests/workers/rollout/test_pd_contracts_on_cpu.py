@@ -24,6 +24,7 @@ import asyncio
 import logging
 import os
 import socket
+import sys
 import types
 import uuid
 from ipaddress import ip_address
@@ -307,6 +308,7 @@ def _sglang_pd_replica(
         gpus_per_node=8,
         config=types.SimpleNamespace(
             disaggregation=types.SimpleNamespace(bootstrap_port=bootstrap_port),
+            custom={},
             ray_actor_max_concurrency=1000,
             tensor_model_parallel_size=prefill_tp,
         ),
@@ -395,6 +397,131 @@ def test_sglang_pd_launch_reports_a_port_reservation_left_behind():
 
     assert len(spawned) == 3
     assert [call[:2] for call in port_calls] == [("reserve", 0), ("release", 0)]
+
+
+def _pdt_config():
+    return OmegaConf.create(
+        dict(name="sglang", tensor_model_parallel_size=2, custom=dict(qwen4_npu_pd=True, qwen4_pdt_mode="cycle"))
+    )
+
+
+@pytest.mark.parametrize("case", ["success", "other_backend", "no_audit", "static", "missing", "nonzero", "timeout"])
+def test_pdt_shutdown_trainer_requires_one_entry_and_eight_successes(case):
+    rollout = _pdt_config()
+    if case == "other_backend":
+        rollout.name = "vllm"
+    if case == "static":
+        rollout.custom.qwen4_pdt_mode = "static"
+    trainer = types.SimpleNamespace(
+        config=OmegaConf.create({"actor_rollout_ref": {"rollout": rollout}}),
+        _pdt_audit=None if case == "no_audit" else types.SimpleNamespace(step=2, pending=None),
+        global_steps=3,
+        llm_server_manager=Mock(),
+    )
+    entry, ray = Mock(), Mock()
+    result = [[0, 0] for _ in range(4)]
+    if case == "nonzero":
+        result[-1][1] = -9
+    ray.get.side_effect = [
+        {} if case == "missing" else {"entry": entry},
+        TimeoutError if case == "timeout" else result,
+    ]
+    finish = _load_functions(
+        "verl/trainer/ppo/v1/trainer_sync.py", ["on_train_end"], "PPOTrainerSync", ray=ray
+    ).on_train_end
+    if case in ("other_backend", "no_audit", "static"):
+        finish(trainer)
+        trainer.llm_server_manager.get_server_registry.remote.assert_not_called()
+        return
+    if case == "success":
+        finish(trainer)
+    else:
+        with pytest.raises(TimeoutError if case == "timeout" else RuntimeError):
+            finish(trainer)
+    assert all(call.kwargs["timeout"] > 0 for call in ray.get.call_args_list)
+    if case == "missing":
+        entry.shutdown_pd_group.remote.assert_not_called()
+    else:
+        entry.shutdown_pd_group.remote.assert_called_once_with(2)
+
+
+@pytest.fixture
+def pdt_shutdown_group(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.io_struct", types.SimpleNamespace(ShutdownReq=object))
+    methods = _load_functions(
+        "verl/workers/rollout/sglang/async_sglang_server.py",
+        ["shutdown_pd", "shutdown_pd_group"],
+        "SGLangHttpServer",
+        ServerStatus=types.SimpleNamespace(Starting="starting"),
+    )
+    servers = []
+    for slot in range(4):
+        manager = Mock(rid_to_state={}, is_ready=lambda: True, _async_dispatch_to_scheduler=AsyncMock())
+        server = types.SimpleNamespace(
+            config=_pdt_config(), base_gpu_id=2 * slot, global_steps=2, tokenizer_manager=manager,
+            _generation_allowed=asyncio.Event(), _scheduler_procs=[Mock(exitcode=None), Mock(exitcode=None)],
+        )
+        server._generation_allowed.set()
+        for proc in server._scheduler_procs:
+            proc.is_alive.side_effect = lambda p=proc: p.exitcode is None
+
+            def join(timeout, p=proc, tm=manager):
+                assert timeout > 0
+                tm._async_dispatch_to_scheduler.assert_awaited_once()
+                p.exitcode = 0
+
+            proc.join.side_effect = join
+        server.shutdown_pd = types.MethodType(methods.shutdown_pd, server)
+        servers.append(server)
+    root = servers[0]
+    root._pd_routes = types.SimpleNamespace(training=True, active=0, failed=False, step=1)
+    root._pd_decode_peers = [Mock(shutdown_pd=Mock(remote=actor.shutdown_pd)) for actor in servers[1:]]
+    root.shutdown_pd_group = types.MethodType(methods.shutdown_pd_group, root)
+    return servers
+
+
+def test_pdt_shutdown_all_slots_drained(pdt_shutdown_group):
+    assert asyncio.run(pdt_shutdown_group[0].shutdown_pd_group(2)) == [[0, 0]] * 4
+    for server in pdt_shutdown_group:
+        assert not server._generation_allowed.is_set()
+        assert server.tokenizer_manager.server_status == "starting"
+        server.tokenizer_manager._subprocess_watchdog.stop.assert_called_once_with()
+        server.tokenizer_manager._async_dispatch_to_scheduler.assert_awaited_once()
+        for proc in server._scheduler_procs:
+            proc.join.assert_called_once()
+
+
+@pytest.mark.parametrize("field,value", [("active", 1), ("failed", True), ("training", False), ("step", 0)])
+def test_pdt_shutdown_rejects_unsafe_group(pdt_shutdown_group, field, value):
+    root = pdt_shutdown_group[0]
+    setattr(root._pd_routes, field, value)
+    with pytest.raises(RuntimeError):
+        asyncio.run(root.shutdown_pd_group(2))
+    for server in pdt_shutdown_group:
+        server.tokenizer_manager._async_dispatch_to_scheduler.assert_not_awaited()
+
+
+def test_pdt_shutdown_rejects_busy_server(pdt_shutdown_group):
+    actor = pdt_shutdown_group[-1]
+    actor.tokenizer_manager.rid_to_state["in-flight"] = object()
+    with pytest.raises(RuntimeError):
+        asyncio.run(actor.shutdown_pd(3, 2))
+    actor.tokenizer_manager._subprocess_watchdog.stop.assert_not_called()
+    actor.tokenizer_manager._async_dispatch_to_scheduler.assert_not_awaited()
+    assert actor._generation_allowed.is_set()
+
+
+@pytest.mark.parametrize("exitcode", [None, -9, 1])
+def test_pdt_shutdown_propagates_timeout_or_failure_after_joining_peers(pdt_shutdown_group, exitcode):
+    bad = pdt_shutdown_group[2]._scheduler_procs[1]
+    bad.join.side_effect = lambda timeout: setattr(bad, "exitcode", exitcode)
+    with pytest.raises(RuntimeError):
+        asyncio.run(pdt_shutdown_group[0].shutdown_pd_group(2))
+    for server in pdt_shutdown_group:
+        for proc in server._scheduler_procs:
+            proc.join.assert_called_once()
+            proc.terminate.assert_not_called()
+            proc.kill.assert_not_called()
 
 
 @pytest.mark.parametrize(
