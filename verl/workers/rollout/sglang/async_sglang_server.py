@@ -59,7 +59,12 @@ from verl.utils.profiler import (
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.sglang.utils.pd_routes import join_pd_outputs
-from verl.workers.rollout.sglang.utils.pd_switch import PDRouteTable, configure_pd_hccl, export_pdt_snapshot
+from verl.workers.rollout.sglang.utils.pd_switch import (
+    PDRouteTable,
+    PolicyPDRouteTable,
+    configure_pd_hccl,
+    export_pdt_snapshot,
+)
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -294,11 +299,29 @@ class SGLangHttpServer:
         if bootstrap_ports is not None:
             if len(bootstrap_ports) != len(decode_peers) + 1:
                 raise ValueError("Expected a bootstrap port per PD actor")
-            self._pd_routes = PDRouteTable(
-                bootstrap_ports,
-                self.config.custom["qwen4_pd_switch_interval"],
-                pdt_mode=self.config.custom.get("qwen4_pdt_mode"),
-            )
+            custom = self.config.custom
+            arm = custom.get("qwen4_pdt_policy")
+            mode, interval = custom.get("qwen4_pdt_mode"), custom["qwen4_pd_switch_interval"]
+            if arm is None:
+                self._pd_routes = PDRouteTable(bootstrap_ports, interval, pdt_mode=mode)
+            else:
+                if mode != "cycle" or self.config.tensor_model_parallel_size != 2 or not custom.get("qwen4_npu_pd"):
+                    raise ValueError("PDT policy requires an NPU TP2 cycle")
+                # The policy belongs to the application. Only its explicit opt-in
+                # path imports Uni-Agent, once in the original prefill actor.
+                from examples.qwen4_rl.pdt_policy import PDTPolicy
+
+                policy = PDTPolicy(arm, **dict(custom.get("qwen4_pdt_policy_config", {})))
+                self._pd_routes = PolicyPDRouteTable(bootstrap_ports, interval, arm=arm, policy=policy)
+
+    async def pdt_event(self, event: dict):
+        """Serialize tool observations and the final queue acknowledgement at the ingress."""
+        if not isinstance(self._pd_routes, PolicyPDRouteTable):
+            raise RuntimeError("PDT events require a policy-enabled ingress")
+        if self.global_steps != event.get("version") or not self._generation_allowed.is_set():
+            self._pd_routes.failed = True
+            raise RuntimeError("PDT event arrived while paused or on a different policy version")
+        return await self._pd_routes.event(event, self._switch_pd_slot)
 
     async def change_pd_role(self, old: str, new: str, step: int, prepare: bool):
         """Run on the original physical actor. Weight-update IPC continues to use the same actor name."""
@@ -665,12 +688,30 @@ class SGLangHttpServer:
                 0, decode, self._disaggregation_bootstrap_port, step,
                 prompt_ids, sampling_params, request_id, image_data, video_data,
             )
-        async with self._pd_routes.pair(step, self._switch_pd_slot) as (p, d, port):
+        metadata = None
+        if isinstance(self._pd_routes, PolicyPDRouteTable):
+            sampling_params = sampling_params.copy()
+            metadata = sampling_params.pop("pdt_request", None)
+            if isinstance(metadata, dict):
+                metadata = metadata.copy()
+            budget = sampling_params.get(
+                "max_new_tokens", sampling_params.get("max_tokens", self.config.response_length)
+            )
+            dispatch = self._pd_routes.pair(
+                step, self._switch_pd_slot, request=metadata, prompt_tokens=len(prompt_ids), budget=budget
+            )
+        else:
+            dispatch = self._pd_routes.pair(step, self._switch_pd_slot)
+        async with dispatch as (p, d, port):
             if self.global_steps != step or not self._generation_allowed.is_set():
                 raise RuntimeError("Generation paused or weights changed during PD switch")
             result = await self._generate_pd_pair(
                 p, d, port, step, prompt_ids, sampling_params, request_id, image_data, video_data,
             )
+            if metadata is not None:
+                if not result.token_ids:
+                    raise RuntimeError("Empty PDT model response")
+                metadata["completion_tokens"] = len(result.token_ids)
             if os.getenv("UA_QWEN4_TRACE") == "1":
                 phase = f" phase={self._pd_routes.phase}" if self._pd_routes.pdt_mode else ""
                 print(f"UA_QWEN4_TRACE event=pd_pair step={step} prefill_slot={p} decode_slot={d}{phase}", flush=True)

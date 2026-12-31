@@ -244,3 +244,176 @@ async def test_pdt_does_not_switch_under_failed_request():
         await asyncio.wait_for(pending, timeout=1)
     assert switch.await_count == 4
     assert table.active == 0 and table.failed
+
+
+class _Policy:
+    """Deterministic application policy with the same event and decision contract."""
+
+    def __init__(self, target=1):
+        self.target = target
+        self.stale = False
+        self.events = []
+        self.checked = asyncio.Event()
+
+    def begin(self, version):
+        self.events.clear()
+
+    def event(self, event):
+        self.events.append(event)
+        return True
+
+    def snapshot(self):
+        kinds = [event["kind"] for event in self.events]
+        return dict(
+            pending=kinds.count("tool_start") - kinds.count("tool_end"),
+            finished=kinds.count("finish"),
+            ready=kinds.count("ready") - kinds.count("start"),
+            active=kinds.count("start") - kinds.count("finish"),
+            tools_started=kinds.count("tool_start"),
+            tools_ended=kinds.count("tool_end"),
+            tools_cancelled=0,
+        )
+
+    def decide(self, *, version, epoch, **kwargs):
+        self.checked.set()
+        return dict(version=version, epoch=epoch - int(self.stale), target=self.target, reason="test")
+
+
+def _metadata(tid, turn, version=0):
+    return dict(trajectory_id=tid, version=version, turn_id=turn, last_turn=turn == 1, completion_tokens=2)
+
+
+def _tool(tid, kind, version=0):
+    event = dict(kind=kind, version=version, trajectory_id=tid, request_id=f"{tid}/call")
+    if kind == "tool_start":
+        event.update(tool="lookup", prefix_tokens=3)
+    return event
+
+
+def _pair(routes, switch, tid, turn=0, version=0):
+    return routes.pair(version, switch, request=_metadata(tid, turn, version), prompt_tokens=12, budget=16)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arm,target", [("fixed1", 1), ("fixed2", 2)])
+async def test_policy_batch_membership_and_training_handoff(arm, target):
+    policy = _Policy(target)
+    routes = module.PolicyPDRouteTable(range(8100, 8104), 1, arm=arm, policy=policy)
+    commits = []
+
+    async def switch(slot, old, new, version, prepare):
+        assert routes.active == 0
+        if not prepare:
+            assert slot == 3
+            commits.append((version, new))
+
+    async def trajectory(tid, version):
+        async with _pair(routes, switch, tid, version=version):
+            await asyncio.sleep(0)
+        await routes.event(_tool(tid, "tool_start", version), switch)
+        await routes.event(_tool(tid, "tool_end", version), switch)
+        async with _pair(routes, switch, tid, turn=1, version=version):
+            assert routes.roles.count("prefill") == target
+            await asyncio.sleep(0)
+
+    await routes.enter_train()  # initial sleep
+    for version in range(2):
+        ids = [f"{version}-{i}" for i in range(32)]
+        await asyncio.gather(*(trajectory(tid, version) for tid in ids))
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            await routes.enter_train()
+        result = await routes.event(dict(kind="batch_close", version=version, trajectory_ids=ids), switch)
+        assert result == dict(
+            version=version, arm=arm, requests=64, trajectories=32, tools=32,
+            switches=2 * (target - 1), epoch=2 * (version + 1) * (target - 1),
+        )
+        assert routes.roles[-1] == "decode"
+        await routes.enter_train()
+    assert commits == ([] if target == 1 else [(v, role) for v in range(2) for role in ("prefill", "decode")])
+
+
+@pytest.mark.asyncio
+async def test_policy_prediction_acts_during_tool_wait_without_next_request():
+    policy = _Policy()
+    routes = module.PolicyPDRouteTable(range(8100, 8104), 1, arm="predict", policy=policy)
+    committed = asyncio.Event()
+
+    async def switch(slot, old, new, version, prepare):
+        if not prepare:
+            assert slot == 3 and not routes.active and policy.snapshot()["pending"] == 1
+            committed.set()
+
+    async with _pair(routes, switch, "a"):
+        pass
+    policy.target = 2
+    await routes.event(_tool("a", "tool_start"), switch)
+    await asyncio.wait_for(committed.wait(), timeout=1)
+    await routes.event(_tool("a", "tool_end"), switch)
+    await asyncio.wait_for(routes._watcher, timeout=1)
+    async with _pair(routes, switch, "a", turn=1):
+        assert routes.phase == routes.epoch == 1 and routes.step == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [True, False])
+async def test_policy_rechecks_after_drain_and_ignores_stale_advice(stale):
+    policy = _Policy()
+    routes = module.PolicyPDRouteTable(range(8100, 8104), 1, arm="backlog", policy=policy)
+    switch = AsyncMock()
+
+    async def second():
+        async with _pair(routes, switch, "b"):
+            assert routes.roles.count("prefill") == (1 if stale else 2)
+
+    async with _pair(routes, switch, "a"):
+        policy.target = 2
+        policy.checked.clear()
+        queued = asyncio.create_task(second())
+        await asyncio.wait_for(policy.checked.wait(), timeout=1)
+        assert not queued.done() and switch.await_count == 4
+        policy.stale = stale
+    await asyncio.wait_for(queued, timeout=1)
+    assert routes.epoch == (0 if stale else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["next_version", "duplicate", "skip_tool", "tool_cancel", "close", "bad_id"])
+async def test_policy_rejects_out_of_order_and_incomplete_batches(invalid):
+    policy = _Policy()
+    routes = module.PolicyPDRouteTable(range(8100, 8104), 1, arm="backlog", policy=policy)
+    switch = AsyncMock()
+    async with _pair(routes, switch, "a"):
+        pass
+    with pytest.raises(RuntimeError):
+        if invalid == "close":
+            await routes.event(dict(kind="batch_close", version=0, trajectory_ids=["a"]), switch)
+        elif invalid in ("tool_cancel", "bad_id"):
+            await routes.event(_tool("a", "tool_start"), switch)
+            event = _tool("a", "tool_cancel" if invalid == "tool_cancel" else "tool_end")
+            if invalid == "bad_id":
+                event["request_id"] = "different"
+            await routes.event(event, switch)
+        else:
+            async with _pair(routes, switch, "a", int(invalid == "skip_tool"), int(invalid == "next_version")):
+                pytest.fail("invalid dispatch")
+    assert routes.failed
+    with pytest.raises(RuntimeError):
+        await routes.enter_train()
+
+
+@pytest.mark.asyncio
+async def test_policy_role_commit_failure_keeps_old_epoch_and_blocks_admission():
+    policy = _Policy(2)
+    routes = module.PolicyPDRouteTable(range(8100, 8104), 1, arm="fixed2", policy=policy)
+
+    async def switch(slot, old, new, version, prepare):
+        if not prepare:
+            raise RuntimeError("commit failed")
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        async with _pair(routes, switch, "a"):
+            pytest.fail("uncommitted role")
+    assert routes.failed and routes.epoch == routes.phase == 0 and routes.roles[-1] == "decode"
+    with pytest.raises(RuntimeError, match="Restart"):
+        async with _pair(routes, switch, "b"):
+            pytest.fail("failed replica")

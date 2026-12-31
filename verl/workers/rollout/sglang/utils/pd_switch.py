@@ -15,9 +15,12 @@
 """Synchronous rollout routing with stable actor identities across SGLang role changes."""
 
 import asyncio
+import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 def configure_pd_hccl(custom, env):
@@ -118,13 +121,17 @@ class PDRouteTable:
                 raise RuntimeError("Cannot enter Train with incomplete or outstanding PDT requests")
             self.training = True
 
-    async def _advance(self, step, switch, phase=0):
+    async def _advance(self, step, switch, phase=0, *, target=None):
         if type(step) is not int or step < 0 or (self.step is not None and step < self.step):
             raise RuntimeError(f"Invalid PD weight version {step}, previous={self.step}")
         if self.active:
             raise RuntimeError("Outstanding PD requests at a synchronous weight boundary")
         desired = self._layout(step)
-        if self.pdt_mode:
+        if target is not None:
+            if self.pdt_mode != "cycle" or type(target) is not int or target not in (1, 2):
+                raise ValueError("Expected a TP2 cycle target with one or two prefill slots")
+            desired = self._layout(self.interval if target == 2 else 0)
+        elif self.pdt_mode:
             # An intra-step role change never advances the policy version.
             desired = self._layout(self.interval if self.pdt_mode == "cycle" and phase == 1 else 0)
         # Check every peer's weight version, including engines that keep their role.
@@ -186,11 +193,7 @@ class PDRouteTable:
                 await self._admit_pdt(step, switch)
             elif step is None or self.step != step:
                 await self._advance(step, switch)
-            ps = [i for i, role in enumerate(self.roles) if role == "prefill"]
-            ds = [i for i, role in enumerate(self.roles) if role == "decode"]
-            p, d = ps[(self.sequence // len(ds)) % len(ps)], ds[self.sequence % len(ds)]
-            self.sequence += 1
-            self.active += 1
+            p, d = self._acquire_pair()
         try:
             yield p, d, self.ports[p]
         except BaseException:
@@ -201,6 +204,266 @@ class PDRouteTable:
             self.active -= 1
             if self.pdt_mode and self.active == 0:
                 self._drained.set()
+
+    def _acquire_pair(self):
+        ps = [i for i, role in enumerate(self.roles) if role == "prefill"]
+        ds = [i for i, role in enumerate(self.roles) if role == "decode"]
+        p, d = ps[(self.sequence // len(ds)) % len(ps)], ds[self.sequence % len(ds)]
+        self.sequence += 1
+        self.active += 1
+        return p, d
+
+
+class PolicyPDRouteTable(PDRouteTable):
+    """Two-turn PDT with a tool between turns and one owner of the routing epoch.
+
+    The policy observes request and tool events on the actor's asyncio loop. Only
+    admission and layout commits take the lock. In particular a finishing model
+    request must never wait behind an action that is draining that same request.
+    """
+
+    def __init__(self, ports, interval, *, arm, policy):
+        super().__init__(ports, interval, pdt_mode="cycle")
+        if arm not in ("fixed1", "fixed2", "backlog", "predict"):
+            raise ValueError("Unexpected PDT policy")
+        self.arm = arm
+        self.policy = policy
+        self.epoch = 0
+        self.closed = False
+        self._wake = asyncio.Event()
+        self._watcher = None
+        self._states = {}
+        self._calls = {}
+        self._inflight = {}
+        self._latency_s = 0.0
+
+    def _check(self, version):
+        if self.failed:
+            raise RuntimeError("PDT policy failed. Restart the replica before dispatch.")
+        if type(version) is not int or version != self.step or self.closed or self.training:
+            raise RuntimeError("PDT event outside the active weight version")
+
+    async def _begin(self, version, switch):
+        if type(version) is not int or version < 0 or self.failed:
+            raise RuntimeError("Invalid PDT weight version or failed replica")
+        async with self._lock:
+            if self.failed:
+                raise RuntimeError("PDT replica failed during weight publication")
+            if self.step == version:
+                return  # another coroutine committed this version during our wait
+            expected = 0 if self.step is None else self.step + 1
+            if version != expected or (self.step is not None and not self.training):
+                raise RuntimeError("PDT requires a completed training handoff and the next weight version")
+            await self._advance(version, switch, target=1)
+            self.policy.begin(version)
+            self.training = self.closed = False
+            self._states.clear()
+            self._calls.clear()
+            self._last_change = None
+            self.issued = self._decisions = 0
+
+    def _decision(self):
+        now = time.monotonic()
+        drain = max((self._latency_s - (now - start) for start in self._inflight.values()), default=0.0)
+        decision = self.policy.decide(
+            version=self.step,
+            epoch=self.epoch,
+            prefills=self.roles.count("prefill"),
+            now=now,
+            last_change=self._last_change,
+            drain_s=max(0.0, drain),
+            phase=self.phase,
+        )
+        if decision["version"] != self.step or decision["epoch"] != self.epoch:
+            return {"target": self.roles.count("prefill"), "reason": "stale_decision"}
+        if type(decision["target"]) is not int or decision["target"] not in (1, 2):
+            raise ValueError("Invalid PDT policy target")
+        return decision
+
+    async def _schedule(self, switch, *, restore=False):
+        """Called with the admission lock. Recheck the workload after any drain."""
+        self._check(self.step)
+        current = self.roles.count("prefill")
+        decision = {"target": 1, "reason": "train_restore"} if restore else self._decision()
+        start = time.perf_counter_ns()
+        drain_ns = 0
+        if decision["target"] != current and self.active:
+            await self._drained.wait()
+            drain_ns = time.perf_counter_ns() - start
+            self._check(self.step)
+            decision = self._decision()
+        target = decision["target"]
+        self._decisions += 1
+        print(
+            f"UA_QWEN4_TRACE event=pdt_decision version={self.step} phase={self.phase} "
+            f"decision_id={self._decisions} arm={self.arm} current={current} target={target} "
+            f"backlog_target={decision.get('backlog_target', target)} "
+            f"forecast_returns={decision.get('forecast_returns', 0)} net_s={decision.get('net_s', 0)} "
+            f"reason={decision['reason']}",
+            flush=True,
+        )
+        if target == current:
+            return
+        drained = time.perf_counter_ns()
+        old = self.roles[-1]
+        prepared = await self._advance(self.step, switch, self.phase + 1, target=target)
+        self._check(self.step)
+        self.epoch += 1
+        self._last_change = time.monotonic()
+        print(
+            f"UA_QWEN4_TRACE event=pdt_switch version={self.step} phase={self.phase} slot=3 "
+            f"old={old} new={self.roles[-1]} drain_ns={drain_ns} "
+            f"switch_ns={time.perf_counter_ns() - drained} start_ns={drained} prepare_end_ns={prepared}",
+            flush=True,
+        )
+
+    async def _watch_tools(self, version, switch):
+        """Allow an idle decode slot to switch while a tool is still executing."""
+        try:
+            while not self.failed and version == self.step and not self.closed:
+                self._wake.clear()
+                async with self._lock:
+                    if version != self.step or self.closed or not self.policy.snapshot()["pending"]:
+                        return
+                    await self._schedule(switch)
+                # Re-evaluate survival estimates and dwell limits without waiting for another prompt.
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            self.failed = True
+            raise
+        except Exception:
+            self.failed = True
+            logger.exception("PDT tool prediction failed at version %s", version)
+
+    async def event(self, event, switch):
+        """Consume a tool event or verify the batch after the producer's queue writes."""
+        try:
+            version = event["version"]
+            self._check(version)
+            kind = event["kind"]
+            if kind == "batch_close":
+                async with self._lock:
+                    self._check(version)
+                    return await self._close(event["trajectory_ids"], switch)
+            tid, call = event["trajectory_id"], event["request_id"]
+            if kind not in ("tool_start", "tool_end", "tool_cancel"):
+                raise ValueError("Expected a successful tool call between PDT turns")
+            if kind == "tool_start":
+                if self._states.get(tid) != "tool_ready" or call in self._calls:
+                    raise RuntimeError("Unexpected or duplicate PDT tool start")
+                self._calls[call] = tid
+                self._states[tid] = "tool_active"
+            else:
+                if self._states.get(tid) != "tool_active" or self._calls.get(call) != tid:
+                    raise RuntimeError("Unexpected or mismatched PDT tool end")
+                self._states[tid] = "returned"
+            if not self.policy.event(event):
+                raise RuntimeError("PDT tool event was not accepted")
+            if kind == "tool_cancel":
+                raise RuntimeError("PDT tool cancelled, batch is incomplete")
+            # Never delay the start of the actual tool behind a drain or switch RPC.
+            if self.arm == "predict":
+                self._wake.set()
+                if kind == "tool_start" and (self._watcher is None or self._watcher.done()):
+                    self._watcher = asyncio.create_task(self._watch_tools(version, switch))
+            return True
+        except BaseException:
+            self.failed = True
+            raise
+
+    async def _close(self, ids, switch):
+        snapshot = self.policy.snapshot()
+        if (
+            not isinstance(ids, list)
+            or len(ids) != 32
+            or len(set(ids)) != 32
+            or set(ids) != self._states.keys()
+            or set(self._states.values()) != {"done"}
+            or self.active
+            or self.issued != 64
+            or snapshot["ready"]
+            or snapshot["active"]
+            or snapshot["pending"]
+            or snapshot["finished"] != self.issued
+            or snapshot["tools_started"] != 32
+            or snapshot["tools_ended"] != 32
+            or snapshot["tools_cancelled"]
+        ):
+            raise RuntimeError("Incomplete or mismatched PDT batch")
+        # All four actors must still be awake here. Their subsequent sleep RPCs run concurrently.
+        if self.roles[-1] != "decode":
+            await self._schedule(switch, restore=True)
+        self.closed = True
+        self._wake.set()
+        summary = dict(
+            version=self.step, arm=self.arm, requests=self.issued, trajectories=len(ids),
+            tools=snapshot["tools_ended"], switches=self.phase, epoch=self.epoch,
+        )
+        print("UA_QWEN4_TRACE event=pdt_closed " + " ".join(f"{k}={v}" for k, v in summary.items()), flush=True)
+        return summary
+
+    async def enter_train(self):
+        async with self._lock:
+            if self.step is None and not self.failed:
+                return
+            if self.failed or self.training or not self.closed or self.active or self.roles[-1] != "decode":
+                raise RuntimeError("Cannot enter Train with an unconfirmed PDT batch")
+            self.training = True
+
+    @asynccontextmanager
+    async def pair(self, step, switch, *, request, prompt_tokens, budget):
+        try:
+            if (
+                not isinstance(request, dict)
+                or type(step) is not int
+                or type(request.get("version")) is not int
+                or request["version"] != step
+            ):
+                raise RuntimeError("PDT request has the wrong weight version")
+            if step != self.step:
+                await self._begin(step, switch)
+            self._check(step)
+            tid, turn = request["trajectory_id"], request["turn_id"]
+            if (
+                not isinstance(tid, str)
+                or not tid
+                or type(turn) is not int
+                or turn not in (0, 1)
+                or request["last_turn"] is not (turn == 1)
+                or self._states.get(tid) != (None if turn == 0 else "returned")
+                or (turn == 0 and len(self._states) >= 32)
+            ):
+                raise RuntimeError("Invalid, duplicate or out-of-order PDT turn")
+            self._states[tid] = "queued"
+            key = f"{tid}/{turn}"
+            model = dict(version=step, trajectory_id=tid, request_id=key, turn_id=turn)
+            self.policy.event(dict(model, kind="ready", prompt_tokens=prompt_tokens, budget=budget))
+            await asyncio.sleep(0)  # let concurrently ready requests contribute to the queue snapshot
+            async with self._lock:
+                self._check(step)
+                await self._schedule(switch)
+                self.policy.event(dict(model, kind="start"))
+                self._inflight[key] = time.monotonic()
+                self.issued += 1
+                self._drained.clear()
+                p, d = self._acquire_pair()
+            try:
+                yield p, d, self.ports[p]
+                self.policy.event(dict(model, kind="finish", completion_tokens=request["completion_tokens"]))
+                self._states[tid] = "done" if turn else "tool_ready"
+            finally:
+                duration = time.monotonic() - self._inflight.pop(key)
+                self._latency_s = 0.8 * self._latency_s + 0.2 * duration if self._latency_s else duration
+                self.active -= 1
+                if self.active == 0:
+                    self._drained.set()
+                    self._wake.set()
+        except BaseException:
+            self.failed = True
+            raise
 
 
 def pdt_snapshot_step(custom):
